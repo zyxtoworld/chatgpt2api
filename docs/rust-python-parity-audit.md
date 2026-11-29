@@ -30,8 +30,8 @@ Rust 版本以当前 `main` 分支为准。这里的“已对齐”表示已经�
 - 图片任务已覆盖提交幂等、按用户隔离、`queued/running/success/error`、结果/usage/耗时、JSON/multipart 编辑输入，以及超时任务的 `resume-poll` 恢复轮询。
 - `/api/logs` 现在会持久化 API 调用、图片后台任务、PPT/PSD 后台任务和账号新增/删除/更新/刷新/异常移除事件；图片成功调用日志可记账号邮箱、conversation id 和结果 URL，内部元数据经响应扩展传递、不写入公开 JSON/SSE；敏感 token 只保留公开引用，调用日志保留受限的请求摘要、状态、耗时和错误。
 - 账号刷新在模型目录暂时不可用时保留最后一次成功的 Web/Codex 模型目录；quota 归零时只清理 image 模型，避免管理页面模型列表被瞬时刷新失败清空。
-- 账号导入新增记录会持久化 Python 1.7 同格式的 `created_at`；ccLoad 有最近刷新时间时优先使用该时间；同 token 重导入会更新记录字段但保留 token key。
-- Rust 服务启动后会按 `refresh_account_interval_minute` 周期刷新正常/限流 access token 账号，并在关闭时停止 watcher；同时恢复图片保留清理和 R2 备份调度。
+- 账号导入新增记录持久化 Python 1.7 同格式的 `created_at`；ccLoad 优先使用最近刷新时间。CPA、Sub2API、ccLoad 导入账号另保存私有来源引用（渠道/服务器 ID 与远端账号 ID/文件名），不出现在账号公开 API。
+- Rust 按 `refresh_account_interval_minute` 刷新正常/限流账号，并重试带来源引用的异常账号；JWT 声明剩余有效期不足 5 分钟或上游确认 access token 无效时，先从原导入渠道重新取 token、用新 token 验证并原子替换，失败后才执行原有异常标记/自动移除策略。手动导入 token 无回源信息。
 - 图片 `n>1` 已按 1.7 的 `image_parallel_generation`、账号级 `image_account_concurrency`、串行/并行结果合并和 `image_check_before_hit_enabled` 运行；Web/Codex 图片入口都经过同一多图调度边界。
 - 图片流已按 1.7 输出 `image.generation.result` 数据块和单一 `[DONE]`，多图会保留 `index/total`；图片 usage 会计算文本、输入图片和输出图片 token。
 - 图片后台任务已按 Python v1.7 写入完整阶段：`getting_account`、`uploading`、`bootstrapping`、`getting_token`、`preparing_conversation`、`starting_generation`、`generating`、`image_stream_resolve_start`、`receiving_image`；`resume-poll` 会读取并使用 `extra_timeout_secs`。
@@ -40,7 +40,7 @@ Rust 版本以当前 `main` 分支为准。这里的“已对齐”表示已经�
 - ccLoad 导入最终进度会合并账号刷新阶段的失败数与错误列表，不再把“凭据获取成功但刷新失败”显示成成功。
 - AI 审核支持 1.7 的 `fail_open`（默认 `true`）；审核服务网络、JSON 或决策异常时按配置放行或失败；各公开路由按 Python 的字段集合提取文本，内部协议转换只审核一次。
 - `/api/accounts` 新增账号现在透传刷新阶段的 `errors` 和刷新后的 items，不再固定返回空错误数组；这与 Python create_accounts 的返回契约一致。
-- 普通 Chat 的上游 401 现会读取 Python `InvalidAccessTokenError` 对应的失效 token 标记；请求尚未输出时标记/按配置移除该账号并继续试池内其它账号。不会仅凭任意 401 移除账号，也不伪造 refresh token 轮换。
+- 普通 Chat 上游 401 按 Python `InvalidAccessTokenError` 识别；来源可回取的账号先更新并验证 access token，再继续账号池 failover；无法回源时按配置标记/移除。不会仅凭任意 401 移除账号，也不保存或交换 refresh/id token。
 - 账号元数据刷新按 1.7 同时请求 `/backend-api/me`、conversation init 和 account check，并复用同一账号 proxy client；三路并发由屏障回归测试覆盖。
 - v1.7 创建 `OpenAIBackendAPI`、CPA 和 OAuth refresh session 时未传 `upstream=True`，因此这些实际请求使用账号 proxy、旧版全局 `proxy` 优先级，而不使用 runtime `single_proxy`。Rust 现与该实际调用默认值一致；legacy global proxy 也已覆盖 CPA 文件浏览/下载、远程图片引用、AI review 和 OpenAI-compatible Chat/Responses/Images/Messages 上游请求。一次 Web 生图尝试复用同一账号 client/cookie jar，Codex 图片使用账号 proxy client，editable 的上传/轮询/下载也复用任务 client。
 - Web 生图 SSE 在 conversation id 已到达、随后流中断时，`image_remove_conversation_always` 仍可按 1.7 清理该 conversation；解析器错误路径通过独立 id sink 保留已观察到的 id。
@@ -96,9 +96,9 @@ Rust 版本以当前 `main` 分支为准。这里的“已对齐”表示已经�
 2. 图片日志与调用前过滤：native Web/Codex 图片在账号选定后失败时会把 lease 邮箱传入失败调用日志，`error` 记录错误消息；Web 生图 SSE 错误也保留已观察到的 conversation ID。Web moderation 失败端到端测试覆盖邮箱、会话 ID 和错误消息。账号切换会清除上一个尝试的 conversation ID；`n>1` 全失败的聚合错误按 Python 不携带子任务账号元数据。成功结果仍将 account email、conversation ID 和 URL 写入日志，公开响应剥离内部字段。OpenAI-compatible 图片 JSON/multipart 请求记录 model/request_text，并在转发前应用敏感词及 AI review；被拦请求不会到上游。OpenAI-compatible 模式没有账号 lease，因此没有账号级元数据来源。Python logger 与 Rust `/api/logs` 仍是不同诊断渠道。
 3. `sensitive_words` 和 `ai_review`：Rust 已接入敏感词拦截、按路由文本提取、base64 替换、100k 截断、Python 决策字符串化、`fail_open` 和内部路由单次审核回归。Python 结构化 logger 的 sanitizer/审核失败事件与 Rust `/api/logs` 不是同一日志渠道，仍是诊断可观察差异。
 4. `chat_completion_cache`：Rust 已实现非流式/流式 TTL cache、in-flight dedupe、owner 取消/失败时唤醒 waiters、去重关闭时仍缓存 stream、Python 消息归一化和递归 JSON key 排序；并发边界已有回归。
-5. `auto_remove_invalid_accounts`、`auto_remove_rate_limited_accounts`：Rust 已实现刷新写回的时间窗口确认、手动刷新立即处理、直接 401 立即标记/删除及刚变为限流时删除；普通 Chat 失效账号回退也有本地 mock 覆盖。10 分钟/30 秒边界和直接失败计数隔离已有回归。
+5. `auto_remove_invalid_accounts`、`auto_remove_rate_limited_accounts`：刷新写回使用时间窗口确认、手动刷新立即处理、直接 401 在按策略处理前先尝试来源回取；刚变为限流时按配置移除。10 分钟/30 秒边界和直接失败计数隔离已有回归。
 6. `image_remove_conversation_after_result`、`image_remove_conversation_always`：Rust 对 Web 图片成功结果与 always 错误/超时路径异步 PATCH 隐藏 conversation；异常 SSE 已保留先前收到的 id。真实上游是否接受 hide PATCH 尚未在线上验证。
-7. refresh token keepalive、过期 access token 自动刷新和 `auto_relogin_after_refresh`：Rust 的 access-token-only 边界不会保存或刷新 Python 维护的 refresh/id token 三件套。
+7. refresh-token keepalive、OAuth refresh-token 交换和 `auto_relogin_after_refresh` 仍不支持；CPA、Sub2API、ccLoad 账号的自动回源只是从原管理渠道重新读取并验证 access token，不保存 refresh/id token。手动导入账号无法自动轮换。
 8. `/api/accounts/refresh` 的失败项现对齐 Python 前端所需 `token`/`error` 字段和匿名 token 摘要，并保留 Rust `code` 扩展；错误文本使用 Rust 安全通用描述，不包含 Python `UpstreamHTTPError` 的 path/status/body，诊断细节仍不同。
 9. refresh errors 会过滤已识别的 TLS/SSL 传输错误以匹配 Python helper；不同 HTTP/TLS 库产生的底层错误字符串不完全相同，罕见 marker 可能分类不同。
 

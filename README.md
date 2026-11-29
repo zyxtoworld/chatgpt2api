@@ -154,12 +154,12 @@ environment:
 ### 号池管理功能
 
 - 轮询可用账号执行图片生成与图片编辑
-- 遇到 Token 失效类错误时自动剔除无效 Token
+- 有效期不足 5 分钟或上游确认 Token 失效时，先尝试从 CPA、Sub2API 或 ccLoad 原导入源获取并验证新 access token；无来源或回源失败时再按配置标记或移除账号
 - 支持网页端配置全局 HTTP / HTTPS / SOCKS5 / SOCKS5H 代理
 - 支持 WARP / FlareSolverr 稳定代理运行时
 - 支持搜索、筛选、导出、手动编辑和清理账号
 - 支持本地账号 JSON（项目、CPA、Sub2API 导出）、远程 CPA/Sub2API 服务器、ccLoad Codex 渠道和直接 `access_token` 导入
-- Sub2API/ccLoad 导入只接受 `access_token`；refresh token、id token 和 OAuth 自动刷新均不支持
+- 手动 access token 导入无法回源；升级前已导入账号需从原渠道重新导入以登记来源；项目不保存 `refresh_token` / `id_token`，也不执行 OAuth token 交换
 
 ### 实验性 / 规划中
 

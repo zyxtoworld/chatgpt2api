@@ -3167,7 +3167,15 @@ pub(super) async fn execute_cpa_import(
     while let Some((name, result)) = active.next().await {
         match result {
             Ok(token) => {
-                imported.push(json!({"access_token": token, "source_type":"codex"}));
+                imported.push(json!({
+                    "access_token": token,
+                    "source_type": "codex",
+                    "_import_source": {
+                        "kind": "cpa",
+                        "server_id": pool_id,
+                        "item_id": name
+                    }
+                }));
                 successful += 1;
             }
             Err(error) => {
@@ -4202,9 +4210,22 @@ pub(super) async fn execute_sub2api_import(
                     .map(|value| super::protocol_anthropic::python_text(Some(value)))
                     .map(|value| value.trim().to_owned())
                     .find(|value| !value.is_empty());
+                let source_item_id = python_remote_string_if_present(object.get("id"), 128)
+                    .filter(|value| !value.trim().is_empty());
                 match token {
                     Some(token) => {
-                        imported.push(json!({"access_token": token, "source_type":"codex"}));
+                        let mut imported_account = json!({
+                            "access_token": token,
+                            "source_type": "codex"
+                        });
+                        if let Some(item_id) = source_item_id {
+                            imported_account["_import_source"] = json!({
+                                "kind": "sub2api",
+                                "server_id": server_id,
+                                "item_id": item_id
+                            });
+                        }
+                        imported.push(imported_account);
                         successful += 1;
                     }
                     None => {
@@ -4379,6 +4400,25 @@ async fn ccload_login_until(
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(ApiError::invalid_request)?;
+    let server_id = server
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(base);
+    let cache_key = format!("ccload:{server_id}");
+    let identity: [u8; 32] = Sha256::digest(format!("{base}\0{password}").as_bytes()).into();
+    if let Some(token) = state
+        .sub2api_login_cache
+        .lock()
+        .await
+        .get(&cache_key)
+        .filter(|(_, cached_identity, expires_at)| {
+            cached_identity == &identity && *expires_at > std::time::Instant::now()
+        })
+        .map(|(token, _, _)| token.clone())
+    {
+        return Ok((base.to_owned(), token));
+    }
     let remaining = deadline
         .checked_duration_since(std::time::Instant::now())
         .ok_or_else(ApiError::upstream)?;
@@ -4402,11 +4442,151 @@ async fn ccload_login_until(
         .get("token")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(ApiError::upstream)?;
+        .ok_or_else(ApiError::upstream)?
+        .to_owned();
     if data.get("role").and_then(Value::as_str) != Some("admin") {
         return Err(ApiError::unauthorized());
     }
-    Ok((base.to_owned(), token.to_owned()))
+    let expires_in = data
+        .get("expires_in")
+        .filter(|value| super::account_pool::account_value_truthy(Some(value)))
+        .and_then(super::python_integer_value)
+        .unwrap_or(3600)
+        .max(60) as u64;
+    let expires_at =
+        std::time::Instant::now() + Duration::from_secs(expires_in.saturating_sub(5 * 60));
+    {
+        let mut cache = state.sub2api_login_cache.lock().await;
+        if cache.len() >= 128
+            && !cache.contains_key(&cache_key)
+            && let Some(oldest_key) = cache.keys().next().cloned()
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(cache_key, (token.clone(), identity, expires_at));
+    }
+    Ok((base.to_owned(), token))
+}
+
+pub(super) async fn refresh_import_source_access_token(
+    state: &AppState,
+    account: &Value,
+) -> Result<Option<String>, &'static str> {
+    let Some(source) = account.get("_import_source").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(kind) = source.get("kind").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(server_id) = source.get("server_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(item_id) = source.get("item_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if super::account_pool::account_import_source_key(account).is_none() {
+        return Ok(None);
+    }
+    match kind {
+        "cpa" => {
+            let pool = registry_item(state, "cpa_pools", server_id)
+                .and_then(|value| value.as_object().cloned())
+                .ok_or("source_unavailable")?;
+            let base = pool
+                .get("base_url")
+                .and_then(Value::as_str)
+                .ok_or("source_unavailable")?
+                .to_owned();
+            let secret = pool
+                .get("secret_key")
+                .and_then(Value::as_str)
+                .ok_or("source_unavailable")?
+                .to_owned();
+            let (_, token) =
+                cpa_download_future(state.clone(), base, secret, item_id.to_owned()).await;
+            token.map(Some).map_err(|_| "source_unavailable")
+        }
+        "sub2api" => {
+            let server =
+                registry_value(state, "sub2api", server_id).map_err(|_| "source_unavailable")?;
+            let base = server
+                .get("base_url")
+                .and_then(Value::as_str)
+                .ok_or("source_unavailable")?;
+            let request = state
+                .client
+                .get(format!("{base}/api/v1/admin/accounts/data"))
+                .query(&[("ids", item_id), ("timezone", "Asia/Shanghai")]);
+            let request = sub2api_request(state, &server, request)
+                .await
+                .map_err(|_| "source_unavailable")?;
+            let value = remote_import_json(state, request)
+                .await
+                .map_err(|_| "source_unavailable")?;
+            let accounts =
+                remote_array(&value, &["accounts", "data"]).ok_or("source_unavailable")?;
+            let account = accounts
+                .iter()
+                .find(|value| {
+                    value
+                        .get("id")
+                        .and_then(|id| python_remote_string_if_present(Some(id), 128))
+                        .as_deref()
+                        == Some(item_id)
+                })
+                .ok_or("source_unavailable")?;
+            let credentials = account
+                .get("credentials")
+                .and_then(Value::as_object)
+                .ok_or("source_unavailable")?;
+            ["access_token", "accessToken", "token"]
+                .into_iter()
+                .filter_map(|key| credentials.get(key))
+                .map(|value| super::protocol_anthropic::python_text(Some(value)))
+                .map(|value| value.trim().to_owned())
+                .find(|value| !value.is_empty())
+                .map(Some)
+                .ok_or("source_unavailable")
+        }
+        "ccload" => {
+            let server =
+                registry_value(state, "ccload", server_id).map_err(|_| "source_unavailable")?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let (base, token) = ccload_login_until(state, &server, deadline)
+                .await
+                .map_err(|_| "source_unavailable")?;
+            let editor = remote_json(
+                state,
+                state
+                    .client
+                    .get(format!("{base}/admin/channels/{item_id}/editor"))
+                    .bearer_auth(token),
+            )
+            .await
+            .map_err(|_| "source_unavailable")?;
+            let channel = editor.get("data").and_then(|data| data.get("channel"));
+            let channel_matches = channel
+                .and_then(|channel| clean_ccload_channel_id(channel.get("id")))
+                .as_deref()
+                == Some(item_id)
+                && channel
+                    .and_then(|channel| channel.get("auth_type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some("codex_oauth");
+            if !channel_matches {
+                return Err("source_unavailable");
+            }
+            normalized_ccload_credential(
+                editor
+                    .get("data")
+                    .and_then(|data| data.get("oauth_credential")),
+            )
+            .map(Some)
+            .ok_or("source_unavailable")
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(super) async fn ccload_servers(
@@ -4979,8 +5159,13 @@ async fn execute_ccload_import(
                     && let Some(access_token) = normalized_ccload_credential(credential)
                 {
                     let mut candidate = json!({
-                            "access_token": access_token,
-                            "source_type": "web",
+                        "access_token": access_token,
+                        "source_type": "web",
+                        "_import_source": {
+                            "kind": "ccload",
+                            "server_id": server_id,
+                            "item_id": id
+                        }
                     });
                     let plan_type = credential
                         .and_then(|value| value.get("plan_type"))

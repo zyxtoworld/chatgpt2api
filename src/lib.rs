@@ -3740,6 +3740,7 @@ fn public_account(record: &AccountRecord, image_inflight: usize) -> Value {
         "id_token",
         "_refresh_token",
         "_id_token",
+        "_import_source",
         "model_sources",
         "_model_source_version",
         "_verified_web_model_paths",
@@ -4335,6 +4336,7 @@ async fn refresh_access_token_account(
         "access_token": token,
         "email": nullable_value(me.get("email")),
         "user_id": nullable_value(me.get("id")),
+        "chatgpt_account_id": nullable_value(default.get("account_id")),
         "type": plan_type,
         "quota": quota,
         "limits_progress": limits_progress,
@@ -4411,7 +4413,16 @@ async fn api_accounts_add(
             if items.iter().any(|item| !item.is_object()) {
                 return Err(ApiError::validation());
             }
-            Ok(items.clone())
+            Ok(items
+                .iter()
+                .map(|item| {
+                    let mut item = item.clone();
+                    if let Some(object) = item.as_object_mut() {
+                        object.remove("_import_source");
+                    }
+                    item
+                })
+                .collect())
         })
         .transpose()?
         .unwrap_or_default();
@@ -4728,6 +4739,13 @@ async fn api_accounts_export(
                         .is_some_and(|value| !value.trim().is_empty())
                 })
         })
+        .map(|item| {
+            let mut item = item;
+            if let Some(object) = item.as_object_mut() {
+                object.remove("_import_source");
+            }
+            item
+        })
         .collect::<Vec<_>>();
     if exported.is_empty() {
         return Err(ApiError::management_bad_request(
@@ -4947,10 +4965,10 @@ fn account_watcher_tokens(state: &AppState) -> Vec<String> {
         .raw_records()
         .into_iter()
         .filter(|record| {
-            matches!(
-                record.get("status").and_then(Value::as_str),
-                None | Some("正常") | Some("限流")
-            )
+            let status = record.get("status").and_then(Value::as_str);
+            matches!(status, None | Some("正常") | Some("限流"))
+                || (status == Some("异常")
+                    && account_pool::account_import_source_key(record).is_some())
         })
         .filter_map(|record| account_token(&record))
         .collect()
@@ -5196,8 +5214,8 @@ async fn refresh_accounts_now_with_deadline(
     progress_events: Option<mpsc::UnboundedSender<AccountRefreshProgressEvent>>,
     defer_invalid_removal: bool,
 ) -> Result<Value, ApiError> {
-    // Refresh account metadata with the existing access token only. Never
-    // exchange, rotate, read, or persist another token type.
+    // Metadata probes use the stored access token only. Invalid-token recovery
+    // may read a replacement from its import source, never via OAuth refresh tokens.
     let remove_rate_limited = auto_remove_rate_limited_enabled(state);
     let remove_invalid = auto_remove_invalid_enabled(state);
 
@@ -5235,7 +5253,7 @@ async fn refresh_accounts_now_with_deadline(
         active_tokens.insert(token.clone());
         let request_state = state.clone();
         active.push(Box::pin(async move {
-            let result = refresh_access_token_account(&request_state, &raw).await;
+            let result = refresh_account_with_source_if_expiring(&request_state, &raw).await;
             (token, account_known, result)
         }));
     }
@@ -5250,7 +5268,7 @@ async fn refresh_accounts_now_with_deadline(
             }
             None => active.next().await,
         };
-        let Some((token, account_known, result)) = next else {
+        let Some((token, account_known, mut result)) = next else {
             stopped_at_deadline = deadline.is_some();
             break;
         };
@@ -5264,6 +5282,22 @@ async fn refresh_accounts_now_with_deadline(
                     .find(|record| account_token(record).as_deref() == Some(token.as_str()))
             })
             .flatten();
+        if account_known && matches!(&result, Err("invalid_token")) {
+            let recovery = match deadline {
+                Some(deadline) => tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    refresh_invalid_account_from_import_source(state, &token),
+                )
+                .await
+                .unwrap_or(Err("refresh_deadline")),
+                None => refresh_invalid_account_from_import_source(state, &token).await,
+            };
+            match recovery {
+                Ok(Some(updated)) => result = Ok(updated),
+                Err(error) => log_import_source_refresh_failure(state, &token, error),
+                Ok(None) => {}
+            }
+        }
         let removed_by_policy = refresh_result_removes_account(
             current_account.as_ref(),
             &result,
@@ -5315,7 +5349,7 @@ async fn refresh_accounts_now_with_deadline(
             active_tokens.insert(token.clone());
             let request_state = state.clone();
             active.push(Box::pin(async move {
-                let result = refresh_access_token_account(&request_state, &raw).await;
+                let result = refresh_account_with_source_if_expiring(&request_state, &raw).await;
                 (token, account_known, result)
             }));
         }
@@ -6268,12 +6302,121 @@ fn append_api_call_log_with_metadata_identity(
     management::append_call_log(state, summary, Value::Object(detail));
 }
 
+async fn refresh_account_with_source_if_expiring(
+    state: &AppState,
+    account: &Value,
+) -> Result<Value, &'static str> {
+    let token = account_token(account).ok_or("invalid_account")?;
+    let expiring_soon = jwt_payload(&token)
+        .get("exp")
+        .and_then(Value::as_i64)
+        .is_some_and(|expires_at| {
+            expires_at
+                <= time::OffsetDateTime::now_utc()
+                    .unix_timestamp()
+                    .saturating_add(300)
+        });
+    if expiring_soon && account_pool::account_import_source_key(account).is_some() {
+        match tokio::time::timeout(
+            Duration::from_secs(120),
+            refresh_invalid_account_from_import_source(state, &token),
+        )
+        .await
+        {
+            Ok(Ok(Some(updated))) => return Ok(updated),
+            Ok(Err(_)) | Err(_) | Ok(Ok(None)) => {}
+        }
+    }
+    refresh_access_token_account(state, account).await
+}
+
+async fn refresh_invalid_account_from_import_source(
+    state: &AppState,
+    old_token: &str,
+) -> Result<Option<Value>, &'static str> {
+    let Some(current) = state
+        .account_store
+        .raw_records()
+        .into_iter()
+        .find(|record| account_token(record).as_deref() == Some(old_token))
+    else {
+        return Ok(None);
+    };
+    let Some(new_token) = management::refresh_import_source_access_token(state, &current).await?
+    else {
+        return Ok(None);
+    };
+    if new_token == old_token {
+        return Ok(None);
+    }
+    let mut candidate = current.clone();
+    candidate["access_token"] = Value::String(new_token);
+    let updated = refresh_access_token_account(state, &candidate).await?;
+    for key in ["chatgpt_account_id", "account_id", "user_id"] {
+        let old_identity = current
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let new_identity = updated
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if old_identity.is_some() && new_identity.is_some() && old_identity != new_identity {
+            return Err("source_identity_mismatch");
+        }
+    }
+    if !state
+        .account_store
+        .update_refreshed_account(old_token, updated.clone())
+        .await
+        .map_err(|_| "storage_error")?
+    {
+        return Ok(None);
+    }
+    let source_kind = current
+        .get("_import_source")
+        .and_then(|source| source.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("import");
+    management::append_account_log(
+        state,
+        "从导入源更新 Access Token",
+        json!({
+            "source": source_kind,
+            "token": public_token_ref(old_token),
+            "replacement": public_token_ref(account_token(&updated).as_deref().unwrap_or_default()),
+        }),
+    );
+    Ok(Some(updated))
+}
+
+fn log_import_source_refresh_failure(state: &AppState, token: &str, error: &str) {
+    management::append_account_log(
+        state,
+        "导入源更新 Access Token 失败",
+        json!({"token": public_token_ref(token), "error": error}),
+    );
+}
+
 async fn record_invalid_token_with_log(
     state: &AppState,
     token: &str,
     error: &str,
     remove_invalid: bool,
 ) {
+    match tokio::time::timeout(
+        Duration::from_secs(120),
+        refresh_invalid_account_from_import_source(state, token),
+    )
+    .await
+    {
+        Ok(Ok(Some(_))) => return,
+        Ok(Err(error)) => log_import_source_refresh_failure(state, token, error),
+        Err(_) => log_import_source_refresh_failure(state, token, "source_refresh_timeout"),
+        Ok(Ok(None)) => {}
+    }
     if state
         .account_store
         .record_invalid_token(token, error, remove_invalid)
@@ -33344,6 +33487,324 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sub2api_and_ccload_sources_return_current_access_tokens() {
+        let sub_data = get(
+            |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(
+                    headers
+                        .get("x-api-key")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("sub-secret")
+                );
+                assert_eq!(query.get("ids").map(String::as_str), Some("sub-account-1"));
+                Json(json!({"accounts": [{
+                    "id": "sub-account-1",
+                    "credentials": {"access_token": "fresh-sub-token"}
+                }]}))
+            },
+        );
+        let ccload_login = post(|| async {
+            Json(json!({"data": {
+                "token": "cc-admin-token",
+                "role": "admin",
+                "expires_in": 3600
+            }}))
+        });
+        let ccload_editor = get(
+            |AxumPath(id): AxumPath<String>, headers: HeaderMap| async move {
+                assert_eq!(id, "7");
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("Bearer cc-admin-token")
+                );
+                Json(json!({"data": {
+                    "channel": {"id": 7, "auth_type": "codex_oauth"},
+                    "oauth_credential": {"access_token": "fresh-cc-token"}
+                }}))
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("import-source mock listener");
+        let address = listener.local_addr().expect("import-source mock address");
+        let base = format!("http://{address}");
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/__ready", get(|| async { StatusCode::NO_CONTENT }))
+                    .route("/api/v1/admin/accounts/data", sub_data)
+                    .route("/login", ccload_login)
+                    .route("/admin/channels/{id}/editor", ccload_editor),
+            )
+            .await
+            .expect("import-source mock server");
+        });
+        let account_path = account_snapshot_path("remote-source-token-fetch");
+        let data_dir = account_path.parent().expect("account data directory");
+        fs::write(&account_path, "[]").expect("empty account snapshot");
+        fs::write(data_dir.join("config.json"), br#"{"proxy":""}"#)
+            .expect("disable global proxy for local test");
+        let state = AppState::new(AppConfig {
+            version: "remote-source-token-fetch".to_owned(),
+            auth_key: Some("admin".to_owned()),
+            models: vec!["auto".to_owned()],
+            upstream_base_url: Some(base.clone()),
+            upstream_auth: None,
+            auth_keys_path: None,
+            models_path: None,
+            accounts_path: Some(account_path.clone()),
+            upstream_protocol: UpstreamProtocol::ChatGpt,
+        })
+        .expect("import-source state");
+        mutate_server_registry(&state, "sub2api", |items| {
+            items.push(json!({
+                "id": "sub-source",
+                "base_url": base,
+                "api_key": "sub-secret"
+            }));
+            Ok(())
+        })
+        .expect("register Sub2API source");
+        mutate_server_registry(&state, "ccload", |items| {
+            items.push(json!({
+                "id": "cc-source",
+                "base_url": base,
+                "password": "cc-password"
+            }));
+            Ok(())
+        })
+        .expect("register ccLoad source");
+        wait_for_test_http_ready(&format!("http://{address}"), "/__ready").await;
+
+        let sub_token = management::refresh_import_source_access_token(
+            &state,
+            &json!({"_import_source": {
+                "kind": "sub2api",
+                "server_id": "sub-source",
+                "item_id": "sub-account-1"
+            }}),
+        )
+        .await
+        .expect("Sub2API source lookup")
+        .expect("Sub2API access token");
+        let cc_token = management::refresh_import_source_access_token(
+            &state,
+            &json!({"_import_source": {
+                "kind": "ccload",
+                "server_id": "cc-source",
+                "item_id": "7"
+            }}),
+        )
+        .await
+        .expect("ccLoad source lookup")
+        .expect("ccLoad access token");
+        assert_eq!(sub_token, "fresh-sub-token");
+        assert_eq!(cc_token, "fresh-cc-token");
+
+        state.account_type_catalog.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_access_token_is_replaced_from_its_registered_cpa_source() {
+        let cpa_download = get(
+            |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("Bearer pool-secret")
+                );
+                let token = match query.get("name").map(String::as_str) {
+                    Some("renew.json") => "fresh-token",
+                    Some("invalid.json") => "fresh-invalid-token",
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                Json(json!({"access_token": token})).into_response()
+            },
+        );
+        let me = get(|headers: HeaderMap| async move {
+            if matches!(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer fresh-token" | "Bearer fresh-invalid-token")
+            ) {
+                Json(json!({"id": "user-1", "email": "user@example.test"})).into_response()
+            } else {
+                (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response()
+            }
+        });
+        let conversation_init = post(|headers: HeaderMap| async move {
+            if matches!(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer fresh-token" | "Bearer fresh-invalid-token")
+            ) {
+                Json(json!({
+                    "default_model_slug": "gpt-test",
+                    "limits_progress": [{"feature_name":"image_gen","remaining":2}]
+                }))
+                .into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        });
+        let account_check = get(|headers: HeaderMap| async move {
+            if matches!(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer fresh-token" | "Bearer fresh-invalid-token")
+            ) {
+                Json(json!({
+                    "accounts": {"default": {"account": {
+                        "account_id": "account-1",
+                        "plan_type": "pro"
+                    }}}
+                }))
+                .into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("token recovery mock listener");
+        let address = listener.local_addr().expect("token recovery mock address");
+        let base = format!("http://{address}");
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/__ready", get(|| async { StatusCode::NO_CONTENT }))
+                    .route("/v0/management/auth-files/download", cpa_download)
+                    .route("/backend-api/me", me)
+                    .route("/backend-api/conversation/init", conversation_init)
+                    .route("/backend-api/accounts/check/v4-2023-04-27", account_check),
+            )
+            .await
+            .expect("token recovery mock server");
+        });
+        let account_path = account_snapshot_path("cpa-source-token-recovery");
+        let data_dir = account_path.parent().expect("account data directory");
+        let expiry = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_add(120);
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expiry}}}"#));
+        let expiring_token = format!("e30.{payload}.signature");
+        fs::write(
+            &account_path,
+            serde_json::to_vec(&json!([
+                {
+                    "access_token": expiring_token,
+                    "source_type": "codex",
+                    "status": "正常",
+                    "chatgpt_account_id": "account-1",
+                    "user_id": "user-1",
+                    "_import_source": {
+                        "kind": "cpa",
+                        "server_id": "cpa-test",
+                        "item_id": "renew.json"
+                    }
+                },
+                {
+                    "access_token": "invalid-token",
+                    "source_type": "codex",
+                    "status": "异常",
+                    "chatgpt_account_id": "account-1",
+                    "user_id": "user-1",
+                    "_import_source": {
+                        "kind": "cpa",
+                        "server_id": "cpa-test",
+                        "item_id": "invalid.json"
+                    }
+                }
+            ]))
+            .expect("source account fixture"),
+        )
+        .expect("write source account fixture");
+        fs::write(
+            data_dir.join("config.json"),
+            br#"{"proxy":"","auto_remove_invalid_accounts":true}"#,
+        )
+        .expect("enable automatic removal and disable global proxy for local test");
+        let state = AppState::new(AppConfig {
+            version: "source-token-recovery".to_owned(),
+            auth_key: Some("admin".to_owned()),
+            models: vec!["auto".to_owned()],
+            upstream_base_url: Some(base.clone()),
+            upstream_auth: None,
+            auth_keys_path: None,
+            models_path: None,
+            accounts_path: Some(account_path.clone()),
+            upstream_protocol: UpstreamProtocol::ChatGpt,
+        })
+        .expect("source token recovery state");
+        mutate_server_registry(&state, "cpa_pools", |items| {
+            items.push(json!({
+                "id": "cpa-test",
+                "name": "test pool",
+                "base_url": base,
+                "secret_key": "pool-secret"
+            }));
+            Ok(())
+        })
+        .expect("register CPA source");
+        wait_for_test_http_ready(&format!("http://{address}"), "/__ready").await;
+
+        let expiring = state
+            .account_store
+            .raw_records()
+            .into_iter()
+            .find(|record| record["access_token"] == expiring_token)
+            .expect("expiring source-linked account");
+        refresh_account_with_source_if_expiring(&state, &expiring)
+            .await
+            .expect("proactive source refresh");
+        record_invalid_token_with_log(&state, "invalid-token", "invalid_token", true).await;
+        let records = state.account_store.raw_records();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .any(|record| record["access_token"] == "fresh-token")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record["access_token"] == "fresh-invalid-token")
+        );
+        assert!(records.iter().all(|record| record["status"] == "正常"));
+        assert!(records.iter().any(|record| {
+            record["access_token"] == "fresh-token"
+                && record["_import_source"]["item_id"] == "renew.json"
+        }));
+        assert!(records.iter().any(|record| {
+            record["access_token"] == "fresh-invalid-token"
+                && record["_import_source"]["item_id"] == "invalid.json"
+        }));
+        assert!(
+            state
+                .account_store
+                .records()
+                .iter()
+                .all(|record| public_account(record, 0).get("_import_source").is_none())
+        );
+
+        state.account_type_catalog.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_import_workers_use_start_snapshots_and_match_error_accounting() {
         let cpa_duplicate_hits = Arc::new(AtomicUsize::new(0));
         let cpa_duplicate_hits_for_route = cpa_duplicate_hits.clone();
@@ -33512,6 +33973,11 @@ mod tests {
             .find(|item| item["access_token"] == "cpa-snapshot-token")
             .expect("CPA import continues from captured configuration");
         assert_eq!(cpa_account["source_type"], "codex");
+        assert_eq!(cpa_account["_import_source"]["kind"], "cpa");
+        assert_eq!(
+            cpa_account["_import_source"]["item_id"],
+            "cpa-snapshot.json"
+        );
         assert!(read_server_registry(&state, "cpa_pools").is_empty());
 
         let duplicate_id = "cpa-duplicate-pool";
@@ -33588,6 +34054,8 @@ mod tests {
             .find(|item| item["access_token"] == "sub-snapshot-token")
             .expect("Sub2API import continues from captured configuration");
         assert_eq!(sub_account["source_type"], "codex");
+        assert_eq!(sub_account["_import_source"]["kind"], "sub2api");
+        assert_eq!(sub_account["_import_source"]["item_id"], "sub-snapshot");
         assert!(read_server_registry(&state, "sub2api").is_empty());
 
         let partial_id = "sub2api-partial-server";

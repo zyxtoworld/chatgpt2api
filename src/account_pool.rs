@@ -1323,17 +1323,31 @@ impl AccountStore {
         mut updated: serde_json::Value,
     ) -> Result<bool, ApiError> {
         self.mutate_raw(|records| {
-            let Some(target) = records
-                .iter_mut()
-                .find(|item| account_payload_token(item).as_deref() == Some(old_token))
+            let updated_token =
+                account_payload_token(&updated).ok_or_else(ApiError::invalid_request)?;
+            if updated_token != old_token
+                && records.iter().any(|item| {
+                    item.get("access_token")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        == Some(updated_token.as_str())
+                })
+            {
+                return Err(ApiError::invalid_request());
+            }
+            let Some(index) = records
+                .iter()
+                .position(|item| account_payload_token(item).as_deref() == Some(old_token))
             else {
                 return Ok(false);
             };
+            let target = &mut records[index];
             if let Some(object) = updated.as_object_mut() {
                 object.remove("success");
                 object.remove("fail");
             }
             let mut merged = merge_account_values(target, &updated);
+            merged["access_token"] = serde_json::Value::String(updated_token);
             if let Some(updated_object) = updated.as_object()
                 && updated_object
                     .get("status")
@@ -1343,7 +1357,11 @@ impl AccountStore {
                 if let Some(status) = updated_object.get("status") {
                     merged["status"] = status.clone();
                 }
-                for key in ["last_refresh_error", "last_refresh_error_at"] {
+                for key in [
+                    "last_invalid_at",
+                    "last_refresh_error",
+                    "last_refresh_error_at",
+                ] {
                     merged
                         .as_object_mut()
                         .expect("merged account object")
@@ -1649,9 +1667,17 @@ fn merge_import_records_in_place(
     incoming: &[serde_json::Value],
 ) -> Result<(usize, usize), ApiError> {
     let mut index_by_token = HashMap::new();
+    let mut index_by_identity = HashMap::new();
+    let mut index_by_source = HashMap::new();
     for (index, record) in records.iter().enumerate() {
         if let Some(token) = account_payload_token(record) {
             index_by_token.insert(token, index);
+        }
+        if let Some(identity) = stable_import_identity_key(record) {
+            index_by_identity.insert(identity, index);
+        }
+        if let Some(source) = account_import_source_key(record) {
+            index_by_source.insert(source, index);
         }
     }
     let mut added = 0usize;
@@ -1669,26 +1695,64 @@ fn merge_import_records_in_place(
             deduped_incoming[index].1 = merged;
             continue;
         }
-        incoming_keys.insert(token, deduped_incoming.len());
-        deduped_incoming.push((String::new(), value));
+        incoming_keys.insert(token.clone(), deduped_incoming.len());
+        deduped_incoming.push((token, value));
     }
-    for (_, value) in deduped_incoming {
-        let Some(token) = account_payload_token(&value) else {
-            continue;
-        };
-        if let Some(index) = index_by_token.get(&token).copied() {
-            let merged = merge_import_account_values(&records[index], &value);
-            if let Some(previous) = account_payload_token(&records[index]) {
-                index_by_token.remove(&previous);
+    for (token, value) in deduped_incoming {
+        let source = account_import_source_key(&value);
+        let identity = stable_import_identity_key(&value);
+        let index = source
+            .as_ref()
+            .and_then(|source| index_by_source.get(source).copied())
+            .or_else(|| {
+                identity
+                    .as_ref()
+                    .and_then(|identity| index_by_identity.get(identity).copied())
+                    .filter(|index| {
+                        source.is_none() || account_import_source_key(&records[*index]).is_none()
+                    })
+            })
+            .or_else(|| index_by_token.get(&token).copied());
+        if let Some(index) = index {
+            if index_by_token
+                .get(&token)
+                .is_some_and(|token_index| *token_index != index)
+            {
+                return Err(ApiError::invalid_request());
             }
-            if let Some(next) = account_payload_token(&merged) {
-                index_by_token.insert(next, index);
+            let old_token = account_payload_token(&records[index]);
+            let old_identity = stable_import_identity_key(&records[index]);
+            let old_source = account_import_source_key(&records[index]);
+            let merged = merge_import_account_values(&records[index], &value);
+            if let Some(old_token) = old_token {
+                index_by_token.remove(&old_token);
+            }
+            if let Some(old_identity) = old_identity {
+                index_by_identity.remove(&old_identity);
+            }
+            if let Some(old_source) = old_source {
+                index_by_source.remove(&old_source);
+            }
+            if let Some(next_token) = account_payload_token(&merged) {
+                index_by_token.insert(next_token, index);
+            }
+            if let Some(next_identity) = stable_import_identity_key(&merged) {
+                index_by_identity.insert(next_identity, index);
+            }
+            if let Some(next_source) = account_import_source_key(&merged) {
+                index_by_source.insert(next_source, index);
             }
             records[index] = merged;
             skipped += 1;
         } else {
             let index = records.len();
             let value = merge_import_account_values(&serde_json::json!({}), &value);
+            if let Some(identity) = stable_import_identity_key(&value) {
+                index_by_identity.insert(identity, index);
+            }
+            if let Some(source) = account_import_source_key(&value) {
+                index_by_source.insert(source, index);
+            }
             records.push(value);
             index_by_token.insert(token, index);
             added += 1;
@@ -1957,6 +2021,28 @@ fn claim_field(payload: &serde_json::Value, path: &[&str]) -> Option<String> {
     nonempty_field(Some(current))
 }
 
+pub(super) fn account_import_source_key(value: &serde_json::Value) -> Option<String> {
+    let source = value.get("_import_source")?.as_object()?;
+    let kind = source.get("kind")?.as_str()?.trim();
+    if !matches!(kind, "cpa" | "sub2api" | "ccload") {
+        return None;
+    }
+    let server_id = source.get("server_id")?.as_str()?.trim();
+    let item_id = source.get("item_id")?.as_str()?.trim();
+    if server_id.is_empty()
+        || server_id.len() > 256
+        || item_id.is_empty()
+        || item_id.len() > 16 * 1024
+    {
+        return None;
+    }
+    Some(format!(
+        "{kind}:{}:{server_id}:{}:{item_id}",
+        server_id.len(),
+        item_id.len()
+    ))
+}
+
 fn account_identity_key(value: &serde_json::Value) -> Option<String> {
     let object = value.as_object()?;
     let access = account_payload_token(value).unwrap_or_default();
@@ -1986,7 +2072,14 @@ fn account_identity_key(value: &serde_json::Value) -> Option<String> {
     .or_else(|| claim_field(&access_payload, &["email"]))
     .or_else(|| claim_field(&id_payload, &["email"]))
     .or_else(|| nonempty_field(object.get("email")));
-    email.map(|email| format!("email:{}", email.to_ascii_lowercase()))
+    email
+        .map(|email| format!("email:{}", email.to_ascii_lowercase()))
+        .or_else(|| {
+            account_import_source_key(value).map(|source| format!("import_source:{source}"))
+        })
+}
+fn stable_import_identity_key(value: &serde_json::Value) -> Option<String> {
+    account_identity_key(value).filter(|identity| identity.starts_with("account_id:"))
 }
 
 fn merge_account_values(
@@ -2260,6 +2353,82 @@ mod tests {
                 .expect("numeric access token is coerced like Python");
         assert_eq!((added, skipped), (1, 0));
         assert_eq!(records[0]["access_token"], "42");
+    }
+    #[test]
+    fn imported_token_rotation_merges_by_source_identity() {
+        let source = json!({
+            "kind": "ccload",
+            "server_id": "ccload-server-1",
+            "item_id": "42"
+        });
+        let mut records = vec![json!({
+            "access_token": "old-token",
+            "status": "异常",
+            "_import_source": source,
+            "success": 3
+        })];
+        let (added, skipped) = super::merge_import_records_in_place(
+            &mut records,
+            &[json!({
+                "access_token": "new-token",
+                "status": "正常",
+                "_import_source": source
+            })],
+        )
+        .expect("source-linked token rotation merges into its existing account");
+        assert_eq!((added, skipped), (0, 1));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["access_token"], "new-token");
+        assert_eq!(records[0]["status"], "正常");
+        assert_eq!(records[0]["success"], 3);
+    }
+
+    #[test]
+    fn imported_token_rotation_merges_by_account_identity_without_source_metadata() {
+        let mut records = vec![json!({
+            "access_token": "old-token",
+            "chatgpt_account_id": "account-1",
+            "status": "异常"
+        })];
+        let (added, skipped) = super::merge_import_records_in_place(
+            &mut records,
+            &[json!({
+                "access_token": "new-token",
+                "chatgpt_account_id": "account-1",
+                "status": "正常"
+            })],
+        )
+        .expect("stable account identity merges rotated token");
+        assert_eq!((added, skipped), (0, 1));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["access_token"], "new-token");
+    }
+    #[test]
+    fn different_import_sources_do_not_merge_by_account_identity() {
+        let mut records = vec![json!({
+            "access_token": "source-a-token",
+            "chatgpt_account_id": "account-1",
+            "_import_source": {
+                "kind": "ccload",
+                "server_id": "server-1",
+                "item_id": "1"
+            }
+        })];
+        let (added, skipped) = super::merge_import_records_in_place(
+            &mut records,
+            &[json!({
+                "access_token": "source-b-token",
+                "chatgpt_account_id": "account-1",
+                "_import_source": {
+                    "kind": "ccload",
+                    "server_id": "server-1",
+                    "item_id": "2"
+                }
+            })],
+        )
+        .expect("separate source identities remain separate accounts");
+        assert_eq!((added, skipped), (1, 0));
+        assert_eq!(records.len(), 2);
     }
 
     #[test]
