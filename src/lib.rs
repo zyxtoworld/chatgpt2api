@@ -6315,15 +6315,15 @@ async fn refresh_account_with_source_if_expiring(
                     .unix_timestamp()
                     .saturating_add(300)
         });
-    if expiring_soon && account_pool::account_import_source_key(account).is_some() {
-        if let Ok(Ok(Some(updated))) = tokio::time::timeout(
+    if expiring_soon
+        && account_pool::account_import_source_key(account).is_some()
+        && let Ok(Ok(Some(updated))) = tokio::time::timeout(
             Duration::from_secs(120),
             refresh_invalid_account_from_import_source(state, &token),
         )
         .await
-        {
-            return Ok(updated);
-        }
+    {
+        return Ok(updated);
     }
     refresh_access_token_account(state, account).await
 }
