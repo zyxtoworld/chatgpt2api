@@ -34003,7 +34003,7 @@ mod tests {
             duplicate_job_id.to_owned(),
         )
         .await;
-        assert_eq!(cpa_duplicate_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(cpa_duplicate_hits.load(Ordering::SeqCst), 3);
         let duplicate_job = read_server_registry(&state, "cpa_pools")
             .into_iter()
             .find(|item| item["id"] == duplicate_id)

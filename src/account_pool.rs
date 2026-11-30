@@ -1709,7 +1709,8 @@ fn merge_import_records_in_place(
                     .as_ref()
                     .and_then(|identity| index_by_identity.get(identity).copied())
                     .filter(|index| {
-                        source.is_none() || account_import_source_key(&records[*index]).is_none()
+                        let existing_source = account_import_source_key(&records[*index]);
+                        source.is_some() != existing_source.is_some()
                     })
             })
             .or_else(|| index_by_token.get(&token).copied());
