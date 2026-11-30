@@ -3341,9 +3341,9 @@ impl DatabaseStorage {
         collection: Collection,
         records: &[Value],
     ) -> Result<(), StorageError> {
-        let (table, record_key_name) = match collection {
-            Collection::Accounts => ("accounts", "access_token"),
-            Collection::AuthKeys => ("auth_keys", "id"),
+        let record_key_name = match collection {
+            Collection::Accounts => "access_token",
+            Collection::AuthKeys => "id",
         };
         let mut incoming = HashSet::with_capacity(records.len());
         let mut encoded = Vec::with_capacity(records.len());
