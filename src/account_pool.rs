@@ -2385,7 +2385,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_token_rotation_merges_by_account_identity_without_source_metadata() {
+    fn source_import_rotation_merges_existing_unlinked_account_by_account_identity() {
         let mut records = vec![json!({
             "access_token": "old-token",
             "chatgpt_account_id": "account-1",
@@ -2396,7 +2396,12 @@ mod tests {
             &[json!({
                 "access_token": "new-token",
                 "chatgpt_account_id": "account-1",
-                "status": "正常"
+                "status": "正常",
+                "_import_source": {
+                    "kind": "ccload",
+                    "server_id": "server-1",
+                    "item_id": "1"
+                }
             })],
         )
         .expect("stable account identity merges rotated token");
