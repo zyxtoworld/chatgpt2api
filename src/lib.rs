@@ -41839,12 +41839,20 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         let (status, invalid) = request(&state, Some("Bearer invalid-key")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(invalid, missing);
+        let last_used_flush = Arc::new(Notify::new());
+        state
+            .auth_store
+            .set_last_used_flush_test_hook(Some(last_used_flush.clone()));
         let (status, normal) = request(&state, Some("Bearer normal-key")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(
             normal,
             json!({"detail": {"error": "需要管理员权限才能执行这个操作"}})
         );
+        tokio::time::timeout(Duration::from_secs(5), last_used_flush.notified())
+            .await
+            .expect("auth last-used flush did not complete");
+        state.auth_store.set_last_used_flush_test_hook(None);
         let (status, admin) = request(&state, Some("Bearer admin-key")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(admin["backend"]["type"], "json");
