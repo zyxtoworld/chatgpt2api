@@ -4406,7 +4406,7 @@ async fn api_accounts_add(
     admin_authenticated(&headers, &state).await?;
     let value = account_json_body(body).await?;
     let object = value.as_object().ok_or_else(ApiError::validation)?;
-    let items = object
+    let items: Vec<Value> = object
         .get("accounts")
         .map(|value| {
             let items = value.as_array().ok_or_else(ApiError::validation)?;
@@ -6308,8 +6308,7 @@ async fn refresh_account_with_source_if_expiring(
 ) -> Result<Value, &'static str> {
     let token = account_token(account).ok_or("invalid_account")?;
     let expiring_soon = jwt_payload(&token)
-        .get("exp")
-        .and_then(Value::as_i64)
+        .and_then(|payload| payload.get("exp").and_then(Value::as_i64))
         .is_some_and(|expires_at| {
             expires_at
                 <= time::OffsetDateTime::now_utc()
