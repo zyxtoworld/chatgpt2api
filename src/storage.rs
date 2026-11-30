@@ -17,7 +17,7 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{
-    Any, AnyConnection, AnyPool, Executor, Row, Transaction,
+    Any, AnyConnection, AnyPool, AssertSqlSafe, Executor, Row, Transaction,
     any::{AnyPoolOptions, AnyRow, install_default_drivers},
     pool::PoolConnection,
 };
@@ -2636,7 +2636,7 @@ impl DatabaseStorage {
                 ),
             };
             connection
-                .execute(statement.as_str())
+                .execute(sqlx::query(AssertSqlSafe(statement)))
                 .await
                 .map_err(|_| StorageError::Unavailable)?;
         }
@@ -2694,7 +2694,7 @@ impl DatabaseStorage {
                 .map_err(|_| StorageError::Invalid)?;
             let quoted_name = name.replace('"', "\"\"");
             let statement = format!("PRAGMA index_info(\"{quoted_name}\")");
-            let indexed_columns = sqlx::query(&statement)
+            let indexed_columns = sqlx::query(AssertSqlSafe(statement))
                 .fetch_all(&mut *connection)
                 .await
                 .map_err(|_| StorageError::Unavailable)?
@@ -3103,7 +3103,7 @@ impl DatabaseStorage {
                         quote_database_identifier(&constraint, self.kind)?
                     );
                     connection
-                        .execute(statement.as_str())
+                        .execute(sqlx::query(AssertSqlSafe(statement)))
                         .await
                         .map_err(|_| StorageError::Unavailable)?;
                 }
@@ -3113,7 +3113,7 @@ impl DatabaseStorage {
                         quote_database_identifier(&index, self.kind)?
                     );
                     connection
-                        .execute(statement.as_str())
+                        .execute(sqlx::query(AssertSqlSafe(statement)))
                         .await
                         .map_err(|_| StorageError::Unavailable)?;
                 }
@@ -3252,7 +3252,7 @@ impl DatabaseStorage {
         };
         let statement =
             format!("SELECT int_value FROM storage_metadata WHERE {key} = 'cumulative_total'");
-        let row = sqlx::query(&statement)
+        let row = sqlx::query(AssertSqlSafe(statement))
             .fetch_optional(&mut *connection)
             .await
             .map_err(|_| StorageError::Unavailable)?;
@@ -3325,7 +3325,7 @@ impl DatabaseStorage {
         let statement =
             format!("UPDATE storage_mutation_locks SET scope = scope WHERE scope = '{scope}'");
         let result = transaction
-            .execute(statement.as_str())
+            .execute(sqlx::query(AssertSqlSafe(statement)))
             .await
             .map_err(|_| StorageError::Unavailable)?;
         if result.rows_affected() != 1 {
@@ -3355,8 +3355,11 @@ impl DatabaseStorage {
             let data = serde_json::to_string(record).map_err(|_| StorageError::Invalid)?;
             encoded.push((key, data));
         }
-        let delete = format!("DELETE FROM {table}");
-        sqlx::query(&delete)
+        let delete = match collection {
+            Collection::Accounts => "DELETE FROM accounts",
+            Collection::AuthKeys => "DELETE FROM auth_keys",
+        };
+        sqlx::query(delete)
             .execute(&mut **transaction)
             .await
             .map_err(|_| StorageError::Unavailable)?;
@@ -3369,7 +3372,7 @@ impl DatabaseStorage {
                         self.kind.bind(2),
                         self.kind.bind(3)
                     );
-                    sqlx::query(&statement)
+                    sqlx::query(AssertSqlSafe(statement))
                         .bind(&key)
                         .bind(token_hash(&key))
                         .bind(data)
@@ -3383,7 +3386,7 @@ impl DatabaseStorage {
                         self.kind.bind(1),
                         self.kind.bind(2)
                     );
-                    sqlx::query(&statement)
+                    sqlx::query(AssertSqlSafe(statement))
                         .bind(&key)
                         .bind(data)
                         .execute(&mut **transaction)
@@ -3411,7 +3414,7 @@ impl DatabaseStorage {
             "UPDATE storage_metadata SET int_value = {} WHERE {key} = 'cumulative_total'",
             self.kind.bind(1)
         );
-        let result = sqlx::query(&update)
+        let result = sqlx::query(AssertSqlSafe(update))
             .bind(cumulative_total)
             .execute(&mut **transaction)
             .await
@@ -3421,7 +3424,7 @@ impl DatabaseStorage {
                 "INSERT INTO storage_metadata({key}, int_value) VALUES ('cumulative_total', {})",
                 self.kind.bind(1)
             );
-            sqlx::query(&insert)
+            sqlx::query(AssertSqlSafe(insert))
                 .bind(cumulative_total)
                 .execute(&mut **transaction)
                 .await
