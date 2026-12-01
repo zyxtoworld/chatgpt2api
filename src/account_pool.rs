@@ -1416,7 +1416,7 @@ impl AccountStore {
             else {
                 return Ok(false);
             };
-            if remove_invalid {
+            if should_auto_remove_invalid_account(&records[index], remove_invalid) {
                 records.remove(index);
             } else if let Some(object) = records[index].as_object_mut() {
                 object.insert(
@@ -2043,6 +2043,20 @@ pub(super) fn account_import_source_key(value: &serde_json::Value) -> Option<Str
         item_id.len()
     ))
 }
+pub(super) fn account_is_ccload_import(value: &serde_json::Value) -> bool {
+    value
+        .get("_import_source")
+        .and_then(|source| source.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind.trim() == "ccload")
+}
+
+pub(super) fn should_auto_remove_invalid_account(
+    value: &serde_json::Value,
+    remove_invalid: bool,
+) -> bool {
+    remove_invalid && !account_is_ccload_import(value)
+}
 
 fn account_identity_key(value: &serde_json::Value) -> Option<String> {
     let object = value.as_object()?;
@@ -2382,6 +2396,38 @@ mod tests {
         assert_eq!(records[0]["access_token"], "new-token");
         assert_eq!(records[0]["status"], "正常");
         assert_eq!(records[0]["success"], 3);
+    }
+    #[tokio::test]
+    async fn invalid_ccload_account_is_retained_when_auto_removal_is_enabled() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "chatgpt2api-ccload-invalid-retained-{}-{nonce}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            br#"[{"access_token":"expired","status":"active","_import_source":{"kind":"ccload","server_id":"cc","item_id":"7"}}]"#,
+        )
+        .expect("account fixture");
+        let store = AccountStore::load(Some(&path)).expect("account store");
+        assert!(!super::should_auto_remove_invalid_account(
+            &json!({"_import_source":{"kind":"ccload"}}),
+            true,
+        ));
+        assert!(
+            store
+                .record_invalid_token("expired", "invalid_token", true)
+                .await
+                .unwrap()
+        );
+        let records = store.raw_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "异常");
+        assert_eq!(records[0]["quota"], 0);
+        fs::remove_file(path).expect("cleanup account fixture");
     }
 
     #[test]

@@ -5119,11 +5119,12 @@ async fn persist_account_refresh_updates(
                 {
                     object.insert("created_at".to_owned(), Value::String(created_at.clone()));
                 }
-                let should_defer = invalid_token_should_defer(
-                    &account_for_deferral,
-                    now_datetime,
-                    defer_invalid_removal,
-                );
+                let should_defer = !account_pool::account_is_ccload_import(&account_for_deferral)
+                    && invalid_token_should_defer(
+                        &account_for_deferral,
+                        now_datetime,
+                        defer_invalid_removal,
+                    );
                 let Some(object) = current[index].as_object_mut() else {
                     continue;
                 };
@@ -5143,7 +5144,10 @@ async fn persist_account_refresh_updates(
                 );
                 if should_defer {
                     deferred_invalid_tokens.push(token.clone());
-                } else if remove_invalid {
+                } else if account_pool::should_auto_remove_invalid_account(
+                    &account_for_deferral,
+                    remove_invalid,
+                ) {
                     invalid_remove_candidates.push(token.clone());
                 } else {
                     object.insert("status".to_owned(), Value::String("异常".to_owned()));
@@ -6415,6 +6419,13 @@ async fn record_invalid_token_with_log(
         Err(_) => log_import_source_refresh_failure(state, token, "source_refresh_timeout"),
         Ok(Ok(None)) => {}
     }
+    let remove_invalid = state
+        .account_store
+        .raw_records()
+        .into_iter()
+        .find(|record| account_token(record).as_deref() == Some(token))
+        .map(|record| account_pool::should_auto_remove_invalid_account(&record, remove_invalid))
+        .unwrap_or(remove_invalid);
     if state
         .account_store
         .record_invalid_token(token, error, remove_invalid)
@@ -20867,8 +20878,10 @@ fn refresh_result_removes_account(
     }
     remove_invalid
         && matches!(result, Err("invalid_token"))
-        && account
-            .is_some_and(|account| !invalid_token_should_defer(account, now, defer_invalid_removal))
+        && account.is_some_and(|account| {
+            account_pool::should_auto_remove_invalid_account(account, remove_invalid)
+                && !invalid_token_should_defer(account, now, defer_invalid_removal)
+        })
 }
 
 fn parse_python_account_time(value: Option<&Value>) -> Option<time::OffsetDateTime> {
@@ -44275,6 +44288,70 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             true,
             now,
         ));
+        let ccload = json!({
+            "created_at": old,
+            "invalid_count": 3,
+            "last_invalid_at": confirmation_elapsed,
+            "_import_source": {"kind":"ccload", "server_id":"cc", "item_id":"7"}
+        });
+        assert!(!account_pool::should_auto_remove_invalid_account(
+            &ccload, true
+        ));
+        assert!(!refresh_result_removes_account(
+            Some(&ccload),
+            &Err("invalid_token"),
+            true,
+            false,
+            true,
+            now,
+        ));
+    }
+    #[tokio::test]
+    async fn invalid_ccload_refresh_marks_abnormal_without_removing_account() {
+        let path = account_snapshot_path("invalid-ccload-refresh-retained");
+        let data_dir = path.parent().expect("account data directory");
+        let token = "expired-ccload-token";
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!([{
+                "access_token": token,
+                "status": "正常",
+                "_import_source": {"kind":"ccload", "server_id":"cc", "item_id":"7"}
+            }]))
+            .expect("account fixture"),
+        )
+        .expect("write account fixture");
+        fs::write(
+            data_dir.join("config.json"),
+            br#"{"auto_remove_invalid_accounts":true}"#,
+        )
+        .expect("enable invalid-account auto removal");
+        let state = AppState::new(AppConfig {
+            version: "ccload-invalid-account-retention".to_owned(),
+            auth_key: Some("admin".to_owned()),
+            models: vec!["auto".to_owned()],
+            upstream_base_url: Some("http://127.0.0.1:1".to_owned()),
+            upstream_auth: None,
+            auth_keys_path: None,
+            models_path: None,
+            accounts_path: Some(path.clone()),
+            upstream_protocol: UpstreamProtocol::ChatGpt,
+        })
+        .expect("state with ccload account");
+        let mut updates = Vec::new();
+        let mut invalid = vec![(token.to_owned(), "invalid_token")];
+        persist_account_refresh_updates(&state, &mut updates, &mut invalid, false)
+            .await
+            .expect("persist invalid ccload account state");
+        let records = state.account_store.raw_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["access_token"], token);
+        assert_eq!(records[0]["status"], "异常");
+        assert_eq!(records[0]["quota"], 0);
+        assert_eq!(records[0]["invalid_count"], 1);
+        state.account_type_catalog.shutdown().await;
+        drop(state);
+        fs::remove_dir_all(data_dir).expect("remove test data directory");
     }
 
     #[test]
