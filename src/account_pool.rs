@@ -1354,6 +1354,14 @@ impl AccountStore {
                     .and_then(serde_json::Value::as_str)
                     .is_some()
             {
+                for key in ["quota", "limits_progress", "restore_at", "invalid_count"] {
+                    if let Some(value) = updated_object.get(key) {
+                        merged
+                            .as_object_mut()
+                            .expect("merged account object")
+                            .insert(key.to_owned(), value.clone());
+                    }
+                }
                 if let Some(status) = updated_object.get("status") {
                     merged["status"] = status.clone();
                 }
@@ -2057,6 +2065,12 @@ pub(super) fn should_auto_remove_invalid_account(
 ) -> bool {
     remove_invalid && !account_is_ccload_import(value)
 }
+pub(super) fn should_auto_remove_rate_limited_account(
+    value: &serde_json::Value,
+    remove_rate_limited: bool,
+) -> bool {
+    remove_rate_limited && !account_is_ccload_import(value)
+}
 
 fn account_identity_key(value: &serde_json::Value) -> Option<String> {
     let object = value.as_object()?;
@@ -2428,6 +2442,15 @@ mod tests {
         assert_eq!(records[0]["status"], "异常");
         assert_eq!(records[0]["quota"], 0);
         fs::remove_file(path).expect("cleanup account fixture");
+    }
+    #[test]
+    fn ccload_rate_limited_accounts_are_not_auto_removed() {
+        let ccload = json!({"_import_source":{"kind":"ccload"}});
+        let other = json!({"_import_source":{"kind":"cpa"}});
+        assert!(!super::should_auto_remove_rate_limited_account(
+            &ccload, true
+        ));
+        assert!(super::should_auto_remove_rate_limited_account(&other, true));
     }
 
     #[test]

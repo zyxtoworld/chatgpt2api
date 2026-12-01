@@ -4028,6 +4028,7 @@ fn python_refresh_token_ref(token: &str) -> String {
 fn refresh_error_message(code: &str) -> &'static str {
     match code {
         "invalid_token" => "invalid access token",
+        "upstream_rate_limited" => "upstream account rate limited",
         "upstream_timeout" => "upstream request timed out",
         "upstream_unavailable" => "upstream request unavailable",
         "tls_error" => "upstream TLS connection failed",
@@ -4199,6 +4200,9 @@ async fn account_upstream_json_at_with_client(
     if status == StatusCode::UNAUTHORIZED {
         return Err("invalid_token");
     }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err("upstream_rate_limited");
+    }
     if !status.is_success() {
         return Err("upstream_error");
     }
@@ -4311,6 +4315,68 @@ async fn refresh_access_token_account(
         ),
     );
     let me = me_result?;
+    let rate_limited = matches!(&init_result, Err("upstream_rate_limited"))
+        || matches!(&account_check_result, Err("upstream_rate_limited"));
+    if rate_limited {
+        for result in [&init_result, &account_check_result] {
+            if let Err(error) = result
+                && *error != "upstream_rate_limited"
+            {
+                return Err(*error);
+            }
+        }
+        let init = init_result.as_ref().ok();
+        let default = account_check_result
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("accounts"))
+            .and_then(|value| value.get("default"))
+            .and_then(|value| value.get("account"))
+            .and_then(Value::as_object);
+        let existing_type = raw
+            .get("type")
+            .filter(|value| account_pool::account_value_truthy(Some(value)))
+            .map(account_pool::python_account_value_string)
+            .unwrap_or_else(|| "free".to_owned());
+        let nullable_value = |value: Option<&Value>| {
+            value
+                .filter(|value| account_pool::account_value_truthy(Some(value)))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let limits_progress = init
+            .and_then(|value| value.get("limits_progress"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let default_model_slug = init
+            .and_then(|value| value.get("default_model_slug"))
+            .or_else(|| raw.get("default_model_slug"));
+        let mut result = json!({
+            "access_token": token,
+            "email": nullable_value(me.get("email")),
+            "user_id": nullable_value(me.get("id")),
+            "chatgpt_account_id": nullable_value(
+                default.and_then(|value| value.get("account_id"))
+                    .or_else(|| raw.get("chatgpt_account_id"))
+            ),
+            "type": default.map(python_refreshed_account_plan_type).unwrap_or(existing_type),
+            "quota": 0,
+            "limits_progress": limits_progress,
+            "default_model_slug": nullable_value(default_model_slug),
+            "restore_at": Value::Null,
+            "status": "限流",
+            "invalid_count": 0,
+            "last_invalid_at": Value::Null,
+            "last_refresh_error": Value::Null,
+            "last_refresh_error_at": Value::Null,
+        });
+        if let Some(source_type) = raw.get("source_type") {
+            result["source_type"] = source_type.clone();
+        }
+        result["_verified_image_capability"] = Value::Bool(false);
+        return canonicalize_account_item(&result).map_err(|_| "invalid_account");
+    }
     let init = init_result?;
     let account_check = account_check_result?;
     let default = account_check
@@ -5154,12 +5220,28 @@ async fn persist_account_refresh_updates(
                     object.insert("quota".to_owned(), Value::from(0));
                 }
             }
-            let remove_tokens = account_tokens_to_remove_after_refresh(
+            let mut remove_tokens = account_tokens_to_remove_after_refresh(
                 updated_records,
                 &invalid_remove_candidates,
                 remove_invalid,
                 remove_rate_limited,
             );
+            remove_tokens.retain(|token| {
+                let rate_limited_update = updated_records.iter().any(|(updated_token, updated)| {
+                    updated_token == token
+                        && updated.get("status").and_then(Value::as_str) == Some("限流")
+                });
+                !rate_limited_update
+                    || current
+                        .iter()
+                        .find(|record| account_token(record).as_deref() == Some(token.as_str()))
+                        .is_none_or(|record| {
+                            account_pool::should_auto_remove_rate_limited_account(
+                                record,
+                                remove_rate_limited,
+                            )
+                        })
+            });
             removed_tokens = remove_tokens.iter().cloned().collect();
             if !remove_tokens.is_empty() {
                 current.retain(|item| {
@@ -20869,6 +20951,9 @@ fn refresh_result_removes_account(
     now: time::OffsetDateTime,
 ) -> bool {
     if remove_rate_limited
+        && account.is_some_and(|account| {
+            account_pool::should_auto_remove_rate_limited_account(account, remove_rate_limited)
+        })
         && result
             .as_ref()
             .ok()
@@ -44305,6 +44390,17 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             true,
             now,
         ));
+        assert!(!account_pool::should_auto_remove_rate_limited_account(
+            &ccload, true
+        ));
+        assert!(!refresh_result_removes_account(
+            Some(&ccload),
+            &Ok(json!({"status":"限流"})),
+            false,
+            true,
+            false,
+            now,
+        ));
     }
     #[tokio::test]
     async fn invalid_ccload_refresh_marks_abnormal_without_removing_account() {
@@ -44352,6 +44448,193 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         state.account_type_catalog.shutdown().await;
         drop(state);
         fs::remove_dir_all(data_dir).expect("remove test data directory");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ccload_token_rotation_persists_new_token_when_quota_probe_is_rate_limited() {
+        let ccload_login = post(|Json(payload): Json<Value>| async move {
+            assert_eq!(payload["password"], "cc-password");
+            Json(json!({"success":true,"data":{"token":"cc-admin","role":"admin"}}))
+        });
+        let ccload_editor = get(|AxumPath(id): AxumPath<String>| async move {
+            let channel_id = id.parse::<u64>().expect("numeric channel id");
+            assert!(matches!(channel_id, 7 | 8));
+            Json(json!({"success":true,"data":{
+                "channel":{"id":channel_id,"enabled":true,"auth_type":"codex_oauth"},
+                "oauth_credential":{"access_token":"fresh-ccload-token"}
+            }}))
+        });
+        let me = get(|headers: HeaderMap| async move {
+            if headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                == Some("Bearer fresh-ccload-token")
+            {
+                Json(json!({"id":"user-1","email":"cc@example.test"})).into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        });
+        let conversation_init = post(|headers: HeaderMap| async move {
+            if headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                == Some("Bearer fresh-ccload-token")
+            {
+                StatusCode::TOO_MANY_REQUESTS.into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        });
+        let account_check = get(|headers: HeaderMap| async move {
+            if headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                == Some("Bearer fresh-ccload-token")
+            {
+                Json(json!({"accounts":{"default":{"account":{
+                    "account_id":"account-1","plan_type":"pro"
+                }}}}))
+                .into_response()
+            } else {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ccLoad rate-limit listener");
+        let address = listener.local_addr().expect("ccLoad rate-limit address");
+        let base = format!("http://{address}");
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/__ready", get(|| async { StatusCode::NO_CONTENT }))
+                    .route("/login", post(ccload_login))
+                    .route("/admin/channels/{id}/editor", get(ccload_editor))
+                    .route("/backend-api/me", get(me))
+                    .route("/backend-api/conversation/init", post(conversation_init))
+                    .route(
+                        "/backend-api/accounts/check/v4-2023-04-27",
+                        get(account_check),
+                    ),
+            )
+            .await
+            .expect("ccLoad rate-limit mock server");
+        });
+
+        let account_path = account_snapshot_path("ccload-rate-limited-token-rotation");
+        let data_dir = account_path.parent().expect("account data directory");
+        let expired_at = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_sub(60);
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expired_at},"sub":"user-1"}}"#));
+        let mismatch_payload =
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expired_at},"sub":"user-2"}}"#));
+        let old_token = format!("e30.{payload}.signature");
+        let mismatch_token = format!("e30.{mismatch_payload}.signature");
+        fs::write(
+            &account_path,
+            serde_json::to_vec(&json!([
+                {
+                    "access_token": old_token,
+                    "invalid_count": 7,
+                    "restore_at": "stale-reset-time",
+                    "status": "异常",
+                    "quota": 0,
+                    "email": "cc@example.test",
+                    "user_id": "user-1",
+                    "chatgpt_account_id": "account-1",
+                    "type": "pro",
+                    "source_type": "codex",
+                    "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"7"}
+                },
+                {
+                    "access_token": mismatch_token,
+                    "status": "异常",
+                    "quota": 0,
+                    "email": "other@example.test",
+                    "user_id": "user-2",
+                    "chatgpt_account_id": "account-2",
+                    "type": "pro",
+                    "source_type": "codex",
+                    "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"8"}
+                }
+            ]))
+            .expect("ccLoad expired-account fixtures"),
+        )
+        .expect("write ccLoad expired-account fixtures");
+        fs::write(
+            data_dir.join("config.json"),
+            br#"{"proxy":"","auto_remove_invalid_accounts":true,"auto_remove_rate_limited_accounts":true}"#,
+        )
+        .expect("enable both automatic removal policies");
+        let state = AppState::new(AppConfig {
+            version: "ccload-rate-limited-token-rotation".to_owned(),
+            auth_key: Some("admin".to_owned()),
+            models: vec!["auto".to_owned()],
+            upstream_base_url: Some(base.clone()),
+            upstream_auth: None,
+            auth_keys_path: None,
+            models_path: None,
+            accounts_path: Some(account_path.clone()),
+            upstream_protocol: UpstreamProtocol::ChatGpt,
+        })
+        .expect("state with ccLoad account");
+        mutate_server_registry(&state, "ccload", |items| {
+            items.push(json!({
+                "id":"cc-rate-limit",
+                "name":"ccLoad rate limit fixture",
+                "base_url":base,
+                "password":"cc-password"
+            }));
+            Ok(())
+        })
+        .expect("register ccLoad source");
+        wait_for_test_http_ready(&format!("http://{address}"), "/__ready").await;
+
+        let first = refresh_accounts_now(&state, &[old_token], None)
+            .await
+            .expect("rotate expired ccLoad token despite quota 429");
+        assert_eq!(first["refreshed"], 1);
+        let records = state.account_store.raw_records();
+        assert_eq!(records.len(), 2);
+        let limited = records
+            .iter()
+            .find(|record| record["access_token"] == "fresh-ccload-token")
+            .expect("new ccLoad access token is persisted");
+        assert_eq!(limited["status"], "限流");
+        assert_eq!(limited["quota"], 0);
+        assert_eq!(limited["user_id"], "user-1");
+        assert_eq!(limited["chatgpt_account_id"], "account-1");
+        assert_eq!(limited["_import_source"]["kind"], "ccload");
+        assert_eq!(limited["restore_at"], Value::Null);
+
+        let mismatch = refresh_invalid_account_from_import_source(&state, &mismatch_token).await;
+        assert!(matches!(mismatch, Err("source_identity_mismatch")));
+        assert!(
+            state
+                .account_store
+                .raw_records()
+                .iter()
+                .any(|record| record["access_token"] == mismatch_token)
+        );
+
+        let second = refresh_accounts_now(&state, &["fresh-ccload-token".to_owned()], None)
+            .await
+            .expect("retain ccLoad source account when rate-limited");
+        assert_eq!(second["refreshed"], 1);
+        let records = state.account_store.raw_records();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|record| {
+            record["access_token"] == "fresh-ccload-token" && record["status"] == "限流"
+        }));
+
+        state.account_type_catalog.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        drop(state);
+        fs::remove_dir_all(data_dir).expect("remove rate-limit test data");
     }
 
     #[test]
