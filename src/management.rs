@@ -5391,7 +5391,7 @@ async fn execute_ccload_import(
             .and_then(Value::as_str)
             .or_else(|| candidate.get("proxy").and_then(Value::as_str))
             .map(ToOwned::to_owned);
-        let ccload_import = super::account_pool::account_is_ccload_import(&current)
+        let ccload_import = super::account_pool::account_is_ccload_import(current)
             || super::account_pool::account_is_ccload_import(candidate);
         let request_state = state.clone();
         let token = token.to_owned();

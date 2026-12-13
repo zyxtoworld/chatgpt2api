@@ -21382,6 +21382,7 @@ pub(crate) async fn fetch_imported_model_catalog(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_imported_account_model_catalog(
     state: &AppState,
     account_type: &str,
