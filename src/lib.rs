@@ -44586,7 +44586,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             let editor_rate_limited_token = editor_rate_limited_token.clone();
             async move {
                 let channel_id = id.parse::<u64>().expect("numeric channel id");
-                assert!(matches!(channel_id, 7 | 8 | 9));
+                assert!((7..=9).contains(&channel_id));
                 let access_token = if channel_id == 9 {
                     editor_rate_limited_token
                 } else {
