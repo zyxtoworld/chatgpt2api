@@ -4314,18 +4314,27 @@ async fn refresh_access_token_account(
             None,
         ),
     );
-    let me = me_result?;
-    let rate_limited = matches!(&init_result, Err("upstream_rate_limited"))
+    let rate_limited = matches!(&me_result, Err("upstream_rate_limited"))
+        || matches!(&init_result, Err("upstream_rate_limited"))
         || matches!(&account_check_result, Err("upstream_rate_limited"));
     if rate_limited {
-        for result in [&init_result, &account_check_result] {
+        for result in [&me_result, &init_result, &account_check_result] {
             if let Err(error) = result
                 && *error != "upstream_rate_limited"
             {
                 return Err(*error);
             }
         }
-        let init = init_result.as_ref().ok();
+        let me = me_result.as_ref().ok();
+        let token_payload = jwt_payload(&token);
+        let token_auth = token_payload
+            .as_ref()
+            .and_then(|payload| payload.get("https://api.openai.com/auth"))
+            .and_then(Value::as_object);
+        let token_profile = token_payload
+            .as_ref()
+            .and_then(|payload| payload.get("https://api.openai.com/profile"))
+            .and_then(Value::as_object);
         let default = account_check_result
             .as_ref()
             .ok()
@@ -4333,6 +4342,76 @@ async fn refresh_access_token_account(
             .and_then(|value| value.get("default"))
             .and_then(|value| value.get("account"))
             .and_then(Value::as_object);
+        let verified_user_id = me
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                token_auth
+                    .and_then(|value| value.get("user_id"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                token_auth
+                    .and_then(|value| value.get("chatgpt_user_id"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                token_payload
+                    .as_ref()
+                    .and_then(|value| value.get("sub"))
+                    .and_then(Value::as_str)
+            });
+        let verified_account_id = default
+            .and_then(|value| value.get("account_id"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                token_auth
+                    .and_then(|value| value.get("chatgpt_account_id"))
+                    .and_then(Value::as_str)
+            });
+        let verified_email = me
+            .and_then(|value| value.get("email"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                token_profile
+                    .and_then(|value| value.get("email"))
+                    .and_then(Value::as_str)
+            });
+        let clean_identity =
+            |value: Option<&str>| value.map(str::trim).filter(|value| !value.is_empty());
+        let existing_user_id = clean_identity(raw.get("user_id").and_then(Value::as_str));
+        let existing_account_id = clean_identity(
+            raw.get("chatgpt_account_id")
+                .or_else(|| raw.get("account_id"))
+                .and_then(Value::as_str),
+        );
+        let mut identity_verified = false;
+        for (existing, replacement) in [
+            (existing_user_id, clean_identity(verified_user_id)),
+            (existing_account_id, clean_identity(verified_account_id)),
+        ] {
+            if let (Some(existing), Some(replacement)) = (existing, replacement) {
+                if existing != replacement {
+                    return Err("source_identity_mismatch");
+                }
+                identity_verified = true;
+            }
+        }
+        if !identity_verified && existing_user_id.is_none() && existing_account_id.is_none() {
+            let existing_email = clean_identity(raw.get("email").and_then(Value::as_str));
+            if let (Some(existing), Some(replacement)) =
+                (existing_email, clean_identity(verified_email))
+            {
+                if !existing.eq_ignore_ascii_case(replacement) {
+                    return Err("source_identity_mismatch");
+                }
+                identity_verified = true;
+            }
+        }
+        if !identity_verified {
+            return Err("source_identity_mismatch");
+        }
+        let init = init_result.as_ref().ok();
         let existing_type = raw
             .get("type")
             .filter(|value| account_pool::account_value_truthy(Some(value)))
@@ -4344,6 +4423,13 @@ async fn refresh_access_token_account(
                 .cloned()
                 .unwrap_or(Value::Null)
         };
+        let identity_value = |value: Option<&str>, fallback: Option<&Value>| {
+            value
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| Value::String(value.to_owned()))
+                .unwrap_or_else(|| nullable_value(fallback))
+        };
         let limits_progress = init
             .and_then(|value| value.get("limits_progress"))
             .and_then(Value::as_array)
@@ -4354,11 +4440,11 @@ async fn refresh_access_token_account(
             .or_else(|| raw.get("default_model_slug"));
         let mut result = json!({
             "access_token": token,
-            "email": nullable_value(me.get("email")),
-            "user_id": nullable_value(me.get("id")),
-            "chatgpt_account_id": nullable_value(
-                default.and_then(|value| value.get("account_id"))
-                    .or_else(|| raw.get("chatgpt_account_id"))
+            "email": identity_value(verified_email, raw.get("email")),
+            "user_id": identity_value(verified_user_id, raw.get("user_id")),
+            "chatgpt_account_id": identity_value(
+                verified_account_id,
+                raw.get("chatgpt_account_id").or_else(|| raw.get("account_id")),
             ),
             "type": default.map(python_refreshed_account_plan_type).unwrap_or(existing_type),
             "quota": 0,
@@ -4377,6 +4463,7 @@ async fn refresh_access_token_account(
         result["_verified_image_capability"] = Value::Bool(false);
         return canonicalize_account_item(&result).map_err(|_| "invalid_account");
     }
+    let me = me_result?;
     let init = init_result?;
     let account_check = account_check_result?;
     let default = account_check
@@ -20599,8 +20686,10 @@ fn health_response(
 }
 
 async fn health(State(state): State<AppState>, Query(query): Query<HealthQuery>) -> Response {
-    const OVERALL: Duration = Duration::from_millis(500);
-    const SUBCHECK: Duration = Duration::from_millis(250);
+    // Cold JSON snapshots can exceed the old 250ms parse budget on production-sized files.
+    // Keep the health request bounded while allowing a validated snapshot reload to finish.
+    const OVERALL: Duration = Duration::from_millis(650);
+    const SUBCHECK: Duration = Duration::from_millis(600);
     if let Some(backend) = state.storage_backend.clone() {
         let cache = state
             .health_snapshot_cache
@@ -44452,52 +44541,103 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ccload_token_rotation_persists_new_token_when_quota_probe_is_rate_limited() {
+        let rate_limited_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "exp": time::OffsetDateTime::now_utc().unix_timestamp().saturating_add(3600),
+                "sub": "user-9",
+                "https://api.openai.com/auth": {
+                    "user_id": "user-9",
+                    "chatgpt_account_id": "account-9"
+                }
+            }))
+            .expect("rate-limited token claims"),
+        );
+        let rate_limited_token = format!("e30.{rate_limited_payload}.signature");
+        let rate_limited_expired_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "exp": time::OffsetDateTime::now_utc().unix_timestamp().saturating_sub(60),
+                "sub": "user-9",
+                "https://api.openai.com/auth": {
+                    "user_id": "user-9",
+                    "chatgpt_account_id": "account-9"
+                }
+            }))
+            .expect("expired rate-limited token claims"),
+        );
+        let rate_limited_old_token = format!("e30.{rate_limited_expired_payload}.signature");
         let ccload_login = post(|Json(payload): Json<Value>| async move {
             assert_eq!(payload["password"], "cc-password");
             Json(json!({"success":true,"data":{"token":"cc-admin","role":"admin"}}))
         });
-        let ccload_editor = get(|AxumPath(id): AxumPath<String>| async move {
-            let channel_id = id.parse::<u64>().expect("numeric channel id");
-            assert!(matches!(channel_id, 7 | 8));
-            Json(json!({"success":true,"data":{
-                "channel":{"id":channel_id,"enabled":true,"auth_type":"codex_oauth"},
-                "oauth_credential":{"access_token":"fresh-ccload-token"}
-            }}))
-        });
-        let me = get(|headers: HeaderMap| async move {
-            if headers
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                == Some("Bearer fresh-ccload-token")
-            {
-                Json(json!({"id":"user-1","email":"cc@example.test"})).into_response()
-            } else {
-                StatusCode::UNAUTHORIZED.into_response()
+        let editor_rate_limited_token = rate_limited_token.clone();
+        let ccload_editor = get(move |AxumPath(id): AxumPath<String>| {
+            let editor_rate_limited_token = editor_rate_limited_token.clone();
+            async move {
+                let channel_id = id.parse::<u64>().expect("numeric channel id");
+                assert!(matches!(channel_id, 7 | 8 | 9));
+                let access_token = if channel_id == 9 {
+                    editor_rate_limited_token
+                } else {
+                    "fresh-ccload-token".to_owned()
+                };
+                Json(json!({"success":true,"data":{
+                    "channel":{"id":channel_id,"enabled":true,"auth_type":"codex_oauth"},
+                    "oauth_credential":{"access_token":access_token}
+                }}))
             }
         });
-        let conversation_init = post(|headers: HeaderMap| async move {
-            if headers
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                == Some("Bearer fresh-ccload-token")
-            {
-                StatusCode::TOO_MANY_REQUESTS.into_response()
-            } else {
-                StatusCode::UNAUTHORIZED.into_response()
+        let me_rate_limited_token = rate_limited_token.clone();
+        let me = get(move |headers: HeaderMap| {
+            let me_rate_limited_token = me_rate_limited_token.clone();
+            async move {
+                let authorization = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok());
+                let expected_rate_limited = format!("Bearer {me_rate_limited_token}");
+                if authorization == Some("Bearer fresh-ccload-token") {
+                    Json(json!({"id":"user-1","email":"cc@example.test"})).into_response()
+                } else if authorization == Some(expected_rate_limited.as_str()) {
+                    StatusCode::TOO_MANY_REQUESTS.into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
             }
         });
-        let account_check = get(|headers: HeaderMap| async move {
-            if headers
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                == Some("Bearer fresh-ccload-token")
-            {
-                Json(json!({"accounts":{"default":{"account":{
-                    "account_id":"account-1","plan_type":"pro"
-                }}}}))
-                .into_response()
-            } else {
-                StatusCode::UNAUTHORIZED.into_response()
+        let init_rate_limited_token = rate_limited_token.clone();
+        let conversation_init = post(move |headers: HeaderMap| {
+            let init_rate_limited_token = init_rate_limited_token.clone();
+            async move {
+                let authorization = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok());
+                let expected_rate_limited = format!("Bearer {init_rate_limited_token}");
+                if authorization == Some("Bearer fresh-ccload-token")
+                    || authorization == Some(expected_rate_limited.as_str())
+                {
+                    StatusCode::TOO_MANY_REQUESTS.into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }
+        });
+        let check_rate_limited_token = rate_limited_token.clone();
+        let account_check = get(move |headers: HeaderMap| {
+            let check_rate_limited_token = check_rate_limited_token.clone();
+            async move {
+                let authorization = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok());
+                let expected_rate_limited = format!("Bearer {check_rate_limited_token}");
+                if authorization == Some("Bearer fresh-ccload-token") {
+                    Json(json!({"accounts":{"default":{"account":{
+                        "account_id":"account-1","plan_type":"pro"
+                    }}}}))
+                    .into_response()
+                } else if authorization == Some(expected_rate_limited.as_str()) {
+                    StatusCode::TOO_MANY_REQUESTS.into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -44559,6 +44699,16 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     "type": "pro",
                     "source_type": "codex",
                     "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"8"}
+                },
+                {
+                    "access_token": rate_limited_old_token,
+                    "status": "异常",
+                    "quota": 0,
+                    "user_id": "user-9",
+                    "chatgpt_account_id": "account-9",
+                    "type": "pro",
+                    "source_type": "codex",
+                    "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"9"}
                 }
             ]))
             .expect("ccLoad expired-account fixtures"),
@@ -44598,7 +44748,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("rotate expired ccLoad token despite quota 429");
         assert_eq!(first["refreshed"], 1);
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
         let limited = records
             .iter()
             .find(|record| record["access_token"] == "fresh-ccload-token")
@@ -44609,6 +44759,21 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         assert_eq!(limited["chatgpt_account_id"], "account-1");
         assert_eq!(limited["_import_source"]["kind"], "ccload");
         assert_eq!(limited["restore_at"], Value::Null);
+
+        let refreshed_me_limited = refresh_accounts_now(&state, &[rate_limited_old_token], None)
+            .await
+            .expect("persist ccLoad token when /me and quota probes are rate-limited");
+        assert_eq!(refreshed_me_limited["refreshed"], 1);
+        let records = state.account_store.raw_records();
+        let limited_with_me_429 = records
+            .iter()
+            .find(|record| record["access_token"] == rate_limited_token)
+            .expect("new access token is persisted when /me returns 429");
+        assert_eq!(limited_with_me_429["status"], "限流");
+        assert_eq!(limited_with_me_429["quota"], 0);
+        assert_eq!(limited_with_me_429["user_id"], "user-9");
+        assert_eq!(limited_with_me_429["chatgpt_account_id"], "account-9");
+        assert_eq!(limited_with_me_429["invalid_count"], 0);
 
         let mismatch = refresh_invalid_account_from_import_source(&state, &mismatch_token).await;
         assert!(matches!(mismatch, Err("source_identity_mismatch")));
@@ -46310,6 +46475,60 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         fs::remove_file(path).expect("cleanup");
     }
 
+    #[tokio::test]
+    async fn json_health_reloads_a_large_snapshot_after_cache_invalidation() {
+        let data_dir =
+            account_snapshot_path("json-health-large-cold-reload").with_extension("data");
+        fs::create_dir_all(&data_dir).expect("JSON health data directory");
+        let accounts_path = data_dir.join("accounts.json");
+        fs::write(&accounts_path, python_shaped_account_snapshot_bytes(None))
+            .expect("large JSON account snapshot");
+        fs::write(
+            data_dir.join("auth_keys.json"),
+            serde_json::to_vec(&json!({
+                "items": [{
+                    "id": "health-user",
+                    "role": "user",
+                    "enabled": true,
+                    "key_hash": auth_key_hash("health-user-key")
+                }]
+            }))
+            .expect("auth snapshot JSON"),
+        )
+        .expect("auth snapshot");
+        let backend =
+            storage::StorageBackend::connect_json(&accounts_path, &data_dir.join("auth_keys.json"))
+                .expect("JSON health backend");
+        let backend = Arc::new(backend);
+        let state = AppState::new_with_storage_backend(
+            AppConfig {
+                version: "json-health-large-cold-reload".to_owned(),
+                auth_key: None,
+                models: vec!["auto".to_owned()],
+                upstream_base_url: None,
+                upstream_auth: None,
+                auth_keys_path: None,
+                models_path: None,
+                accounts_path: None,
+                upstream_protocol: UpstreamProtocol::OpenAi,
+            },
+            backend.clone(),
+            data_dir.clone(),
+        )
+        .await
+        .expect("JSON health state");
+        state.account_store.invalidate();
+
+        let health = health_json(&state).await;
+        assert_eq!(health["storage"]["health"]["status"], "healthy");
+        assert_eq!(health["accounts"]["total"], 1_491);
+        assert_eq!(health["accounts"]["abnormal"], 0);
+
+        state.account_type_catalog.shutdown().await;
+        drop(state);
+        backend.close().await;
+        fs::remove_dir_all(data_dir).expect("JSON health test cleanup");
+    }
     fn python_shaped_account_snapshot_bytes(target_bytes: Option<usize>) -> Vec<u8> {
         let refresh_token = "r".repeat(2_048);
         let id_token = "i".repeat(2_048);
