@@ -4560,7 +4560,7 @@ pub(super) async fn refresh_import_source_access_token(
                 state
                     .client
                     .get(format!("{base}/admin/channels/{item_id}/editor"))
-                    .bearer_auth(token),
+                    .bearer_auth(&token),
                 deadline,
             )
             .await
