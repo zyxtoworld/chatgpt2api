@@ -8021,7 +8021,7 @@ mod tests {
             "/slow",
             axum::routing::get(|| async {
                 let body = axum::body::Body::from_stream(futures_util::stream::pending::<
-                    Result<bytes::Bytes, std::convert::Infallible>,
+                    Result<axum::body::Bytes, std::convert::Infallible>,
                 >());
                 axum::response::Response::builder()
                     .status(axum::http::StatusCode::OK)
