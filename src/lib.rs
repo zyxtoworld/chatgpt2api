@@ -44546,6 +44546,14 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         assert_eq!(records[0]["status"], "异常");
         assert_eq!(records[0]["quota"], 0);
         assert_eq!(records[0]["invalid_count"], 1);
+        let log_records = fs::read_to_string(data_dir.join("logs.jsonl"))
+            .expect("read failed account refresh log");
+        let failure_log = log_records
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|record| record["summary"] == "账号刷新失败")
+            .expect("failed account refresh log");
+        assert_eq!(failure_log["detail"]["token"], public_token_ref(token));
         state.account_type_catalog.shutdown().await;
         drop(state);
         fs::remove_dir_all(data_dir).expect("remove test data directory");
