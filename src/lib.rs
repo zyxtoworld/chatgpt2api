@@ -6555,7 +6555,9 @@ fn import_source_token_identity_matches(account: &Value, token: &str) -> Result<
     let profile = payload
         .get("https://api.openai.com/profile")
         .and_then(Value::as_object);
-    let identity = |value: Option<&str>| value.map(str::trim).filter(|value| !value.is_empty());
+    fn identity(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
     let new_user_id = identity(
         auth.and_then(|value| value.get("user_id"))
             .and_then(Value::as_str)
