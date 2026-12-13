@@ -44640,7 +44640,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                 let access_token = if channel_id == 9 {
                     editor_rate_limited_token
                 } else {
-                    "fresh-ccload-token".to_owned()
+                    "stale-editor-token".to_owned()
                 };
                 Json(json!({"success":true,"data":{
                     "channel":{"id":channel_id,"enabled":true,"auth_type":"codex_oauth"},
@@ -44648,6 +44648,25 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                 }}))
             }
         });
+        let ccload_refresh = post(
+            move |AxumPath(id): AxumPath<String>, headers: HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("Bearer cc-admin"),
+                );
+                let channel_id = id.parse::<u64>().expect("numeric channel id");
+                if channel_id == 9 {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                assert!(matches!(channel_id, 7 | 8));
+                Json(json!({"success":true,"data":{
+                    "oauth_credential":{"access_token":"fresh-ccload-token"}
+                }}))
+                .into_response()
+            },
+        );
         let me_rate_limited_token = rate_limited_token.clone();
         let me = get(move |headers: HeaderMap| {
             let me_rate_limited_token = me_rate_limited_token.clone();
@@ -44714,6 +44733,10 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     .route("/__ready", get(|| async { StatusCode::NO_CONTENT }))
                     .route("/login", post(ccload_login))
                     .route("/admin/channels/{id}/editor", get(ccload_editor))
+                    .route(
+                        "/admin/channels/{id}/codex-credential/refresh",
+                        post(ccload_refresh),
+                    )
                     .route("/backend-api/me", get(me))
                     .route("/backend-api/conversation/init", post(conversation_init))
                     .route(

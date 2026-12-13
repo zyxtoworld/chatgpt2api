@@ -4578,13 +4578,28 @@ pub(super) async fn refresh_import_source_access_token(
             if !channel_matches {
                 return Err("source_unavailable");
             }
-            normalized_ccload_credential(
+            let editor_credential = normalized_ccload_credential(
                 editor
                     .get("data")
                     .and_then(|data| data.get("oauth_credential")),
             )
-            .map(Some)
-            .ok_or("source_unavailable")
+            .ok_or("source_unavailable")?;
+            let refresh_url = format!("{base}/admin/channels/{item_id}/codex-credential/refresh");
+            let refreshed = remote_json_until(
+                state,
+                state.client.post(refresh_url).bearer_auth(token),
+                deadline,
+            )
+            .await
+            .ok()
+            .and_then(|value| {
+                normalized_ccload_credential(
+                    value
+                        .get("data")
+                        .and_then(|data| data.get("oauth_credential")),
+                )
+            });
+            Ok(Some(refreshed.unwrap_or(editor_credential)))
         }
         _ => Ok(None),
     }
