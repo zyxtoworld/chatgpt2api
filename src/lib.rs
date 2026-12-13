@@ -4377,8 +4377,12 @@ async fn refresh_access_token_account(
                     .and_then(|value| value.get("email"))
                     .and_then(Value::as_str)
             });
-        let clean_identity =
-            |value: Option<&str>| value.map(str::trim).filter(|value| !value.is_empty());
+        let clean_identity = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+        };
         let existing_user_id = clean_identity(raw.get("user_id").and_then(Value::as_str));
         let existing_account_id = clean_identity(
             raw.get("chatgpt_account_id")
@@ -4402,7 +4406,7 @@ async fn refresh_access_token_account(
             if let (Some(existing), Some(replacement)) =
                 (existing_email, clean_identity(verified_email))
             {
-                if !existing.eq_ignore_ascii_case(replacement) {
+                if !existing.eq_ignore_ascii_case(&replacement) {
                     return Err("source_identity_mismatch");
                 }
                 identity_verified = true;
