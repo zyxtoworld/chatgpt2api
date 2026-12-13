@@ -44910,7 +44910,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             record["access_token"] == "fresh-editor-token"
                 && record["_import_source"]["item_id"] == "10"
         }));
-        assert_eq!(refresh_call_count.load(Ordering::SeqCst), 3);
+        assert_eq!(refresh_call_count.load(Ordering::SeqCst), 2);
 
         let second = refresh_accounts_now(&state, &["fresh-ccload-token".to_owned()], None)
             .await
