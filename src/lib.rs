@@ -6540,6 +6540,67 @@ async fn refresh_account_with_source_if_expiring(
     refresh_access_token_account(state, account).await
 }
 
+fn import_source_token_identity_matches(account: &Value, token: &str) -> Result<(), &'static str> {
+    let payload = jwt_payload(token).ok_or("source_identity_mismatch")?;
+    let expires_at = payload
+        .get("exp")
+        .and_then(Value::as_i64)
+        .ok_or("source_identity_mismatch")?;
+    if expires_at <= time::OffsetDateTime::now_utc().unix_timestamp() {
+        return Err("source_identity_mismatch");
+    }
+    let auth = payload
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object);
+    let profile = payload
+        .get("https://api.openai.com/profile")
+        .and_then(Value::as_object);
+    let identity = |value: Option<&str>| value.map(str::trim).filter(|value| !value.is_empty());
+    let new_user_id = identity(
+        auth.and_then(|value| value.get("user_id"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                auth.and_then(|value| value.get("chatgpt_user_id"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| payload.get("sub").and_then(Value::as_str)),
+    );
+    let new_account_id = identity(
+        auth.and_then(|value| value.get("chatgpt_account_id"))
+            .and_then(Value::as_str),
+    );
+    let old_user_id = identity(account.get("user_id").and_then(Value::as_str));
+    let old_account_id = identity(
+        account
+            .get("chatgpt_account_id")
+            .or_else(|| account.get("account_id"))
+            .and_then(Value::as_str),
+    );
+    let mut verified = false;
+    for (existing, replacement) in [(old_user_id, new_user_id), (old_account_id, new_account_id)] {
+        if let (Some(existing), Some(replacement)) = (existing, replacement) {
+            if existing != replacement {
+                return Err("source_identity_mismatch");
+            }
+            verified = true;
+        }
+    }
+    if !verified && old_user_id.is_none() && old_account_id.is_none() {
+        let old_email = identity(account.get("email").and_then(Value::as_str));
+        let new_email = identity(
+            profile
+                .and_then(|value| value.get("email"))
+                .and_then(Value::as_str),
+        );
+        if let (Some(existing), Some(replacement)) = (old_email, new_email) {
+            if !existing.eq_ignore_ascii_case(replacement) {
+                return Err("source_identity_mismatch");
+            }
+            verified = true;
+        }
+    }
+    verified.then_some(()).ok_or("source_identity_mismatch")
+}
 async fn refresh_invalid_account_from_import_source(
     state: &AppState,
     old_token: &str,
@@ -6560,8 +6621,22 @@ async fn refresh_invalid_account_from_import_source(
         return Ok(None);
     }
     let mut candidate = current.clone();
-    candidate["access_token"] = Value::String(new_token);
-    let updated = refresh_access_token_account(state, &candidate).await?;
+    candidate["access_token"] = Value::String(new_token.clone());
+    let updated = match refresh_access_token_account(state, &candidate).await {
+        Ok(updated) => updated,
+        Err("invalid_token") => {
+            import_source_token_identity_matches(&current, &new_token)?;
+            candidate["status"] = Value::String("正常".to_owned());
+            candidate["quota"] = Value::from(0);
+            candidate["restore_at"] = Value::Null;
+            candidate["invalid_count"] = Value::from(0);
+            candidate["last_invalid_at"] = Value::Null;
+            candidate["last_refresh_error"] = Value::Null;
+            candidate["last_refresh_error_at"] = Value::Null;
+            canonicalize_account_item(&candidate).map_err(|_| "invalid_account")?
+        }
+        Err(error) => return Err(error),
+    };
     for key in ["chatgpt_account_id", "account_id", "user_id"] {
         let old_identity = current
             .get(key)
@@ -44642,7 +44717,18 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             Json(json!({"success":true,"data":{"token":"cc-admin","role":"admin"}}))
         });
         let editor_rate_limited_token = rate_limited_token.clone();
-        let editor_rotated_token = "fresh-editor-token".to_owned();
+        let rotated_claims = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "exp": time::OffsetDateTime::now_utc().unix_timestamp().saturating_add(3600),
+                "sub": "user-1",
+                "https://api.openai.com/auth": {
+                    "user_id": "user-1",
+                    "chatgpt_account_id": "account-1"
+                }
+            }))
+            .expect("rotated CCLoad token claims"),
+        );
+        let editor_rotated_token = format!("e30.{rotated_claims}.rotated-signature");
         let editor_rotated_token_for_route = editor_rotated_token.clone();
         let ccload_editor = get(move |AxumPath(id): AxumPath<String>| {
             let editor_rate_limited_token = editor_rate_limited_token.clone();
@@ -44696,9 +44782,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     .get(header::AUTHORIZATION)
                     .and_then(|value| value.to_str().ok());
                 let expected_rate_limited = format!("Bearer {me_rate_limited_token}");
-                if authorization == Some("Bearer fresh-ccload-token")
-                    || authorization == Some("Bearer fresh-editor-token")
-                {
+                if authorization == Some("Bearer fresh-ccload-token") {
                     Json(json!({"id":"user-1","email":"cc@example.test"})).into_response()
                 } else if authorization == Some(expected_rate_limited.as_str()) {
                     StatusCode::TOO_MANY_REQUESTS.into_response()
@@ -44719,8 +44803,6 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     || authorization == Some(expected_rate_limited.as_str())
                 {
                     StatusCode::TOO_MANY_REQUESTS.into_response()
-                } else if authorization == Some("Bearer fresh-editor-token") {
-                    Json(json!({"limits_progress":[]})).into_response()
                 } else {
                     StatusCode::UNAUTHORIZED.into_response()
                 }
@@ -44734,9 +44816,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     .get(header::AUTHORIZATION)
                     .and_then(|value| value.to_str().ok());
                 let expected_rate_limited = format!("Bearer {check_rate_limited_token}");
-                if authorization == Some("Bearer fresh-ccload-token")
-                    || authorization == Some("Bearer fresh-editor-token")
-                {
+                if authorization == Some("Bearer fresh-ccload-token") {
                     Json(json!({"accounts":{"default":{"account":{
                         "account_id":"account-1","plan_type":"pro"
                     }}}}))
@@ -44907,7 +44987,9 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         assert_eq!(rotated["refreshed"], 1);
         let rotated_records = state.account_store.raw_records();
         assert!(rotated_records.iter().any(|record| {
-            record["access_token"] == "fresh-editor-token"
+            record["access_token"] == editor_rotated_token
+                && record["status"] == "正常"
+                && record["quota"] == 0
                 && record["_import_source"]["item_id"] == "10"
         }));
         assert_eq!(refresh_call_count.load(Ordering::SeqCst), 2);
