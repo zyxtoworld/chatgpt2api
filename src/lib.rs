@@ -5354,7 +5354,7 @@ async fn persist_account_refresh_updates(
         management::append_account_log(
             state,
             "账号刷新失败",
-            json!({"token": public_token_ref(&token), "error": code}),
+            json!({"token": token, "error": code}),
         );
     }
     for token in deferred_invalid_tokens {
