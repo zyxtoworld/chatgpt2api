@@ -22451,8 +22451,11 @@ impl AccountTypeCatalog {
             // owns the representative fetch and its bounded retry policy.
             if let Some(candidate) = candidate_accounts.first() {
                 let base_url = self.base_url.as_deref()?;
-                let (client, _) = self
-                    .model_catalog_client(candidate.proxy_url.as_deref(), Some(&candidate.token));
+                let (client, _) = self.model_catalog_client(
+                    candidate.proxy_url.as_deref(),
+                    Some(&candidate.token),
+                    false,
+                );
                 if let Some(models) =
                     fetch_imported_model_catalog_request(ImportedModelCatalogRequest {
                         cache: self.imported_model_catalog.clone(),
@@ -22514,8 +22517,11 @@ impl AccountTypeCatalog {
         }
         for candidate in candidate_accounts {
             let base_url = self.base_url.as_deref()?;
-            let (client, _) =
-                self.model_catalog_client(candidate.proxy_url.as_deref(), Some(&candidate.token));
+            let (client, _) = self.model_catalog_client(
+                candidate.proxy_url.as_deref(),
+                Some(&candidate.token),
+                false,
+            );
             let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
             let request = client
                 .get(url)
@@ -22579,7 +22585,7 @@ impl AccountTypeCatalog {
         deadline: Instant,
     ) -> Option<Vec<PublicModel>> {
         let base_url = self.base_url.as_deref()?;
-        let (client, proxy_url) = self.model_catalog_client(account_proxy, Some(token));
+        let (client, proxy_url) = self.model_catalog_client(account_proxy, Some(token), false);
         let context = self
             .account_store
             .records()
@@ -22607,7 +22613,7 @@ impl AccountTypeCatalog {
     async fn fetch_anonymous_models(&self, deadline: Instant) -> Option<Vec<PublicModel>> {
         if self.protocol == UpstreamProtocol::ChatGpt {
             let base_url = self.base_url.as_deref()?;
-            let (client, _) = self.model_catalog_client(None, None);
+            let (client, _) = self.model_catalog_client(None, None, false);
             let context = NativeRequestContext::new();
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -22678,7 +22684,7 @@ impl AccountTypeCatalog {
         }
         let base_url = self.base_url.as_deref()?;
         let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
-        let (client, _) = self.model_catalog_client(None, None);
+        let (client, _) = self.model_catalog_client(None, None, false);
         let response = match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             client.get(url).send(),
@@ -45531,6 +45537,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             &json!({"enabled":true,"egress_mode":"single_proxy","proxy_url":"http://runtime:8080"}),
             None,
             Some("http://global:3128"),
+            false,
         );
         assert_eq!(profile.proxy_source, "global");
         assert_eq!(profile.proxy_url, "http://global:3128");

@@ -4844,7 +4844,7 @@ fn terminal_ccload_channel_catalog(id: &str, status: &str) -> Value {
 
 async fn load_ccload_channel_models(
     state: &AppState,
-    _server_id: &str,
+    server_id: &str,
     server: &Map<String, Value>,
     ids: Vec<String>,
 ) -> Result<Vec<Value>, ApiError> {
