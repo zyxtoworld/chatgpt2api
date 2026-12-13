@@ -4389,10 +4389,18 @@ async fn refresh_access_token_account(
                 .or_else(|| raw.get("account_id"))
                 .and_then(Value::as_str),
         );
+        let has_existing_stable_identity =
+            existing_user_id.is_some() || existing_account_id.is_some();
         let mut identity_verified = false;
         for (existing, replacement) in [
-            (existing_user_id, clean_identity(verified_user_id)),
-            (existing_account_id, clean_identity(verified_account_id)),
+            (
+                existing_user_id.as_deref(),
+                clean_identity(verified_user_id),
+            ),
+            (
+                existing_account_id.as_deref(),
+                clean_identity(verified_account_id),
+            ),
         ] {
             if let (Some(existing), Some(replacement)) = (existing, replacement) {
                 if existing != replacement {
@@ -4401,7 +4409,7 @@ async fn refresh_access_token_account(
                 identity_verified = true;
             }
         }
-        if !identity_verified && existing_user_id.is_none() && existing_account_id.is_none() {
+        if !identity_verified && !has_existing_stable_identity {
             let existing_email = clean_identity(raw.get("email").and_then(Value::as_str));
             if let (Some(existing), Some(replacement)) =
                 (existing_email, clean_identity(verified_email))
