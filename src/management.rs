@@ -4555,12 +4555,13 @@ pub(super) async fn refresh_import_source_access_token(
             let (base, token) = ccload_login_until(state, &server, deadline)
                 .await
                 .map_err(|_| "source_unavailable")?;
-            let editor = remote_json(
+            let editor = remote_json_until(
                 state,
                 state
                     .client
                     .get(format!("{base}/admin/channels/{item_id}/editor"))
                     .bearer_auth(token),
+                deadline,
             )
             .await
             .map_err(|_| "source_unavailable")?;
@@ -7997,7 +7998,8 @@ mod tests {
         ccload_model_entries, ccload_model_ids, ccload_model_payload, ccload_recent_refresh_time,
         cpa_remote_proxy_profile, log_id, log_uuid_hex, merge_ccload_account_catalog,
         normalized_ccload_credential, parse_r2_list_xml, public_backup_error, public_registry_item,
-        python_integer_or_zero, python_remote_string_if_present, sub2api_page_items,
+        python_integer_or_zero, python_remote_string_if_present, remote_json_until,
+        sub2api_page_items,
     };
 
     use crate::model_pool::ModelProvenance;
@@ -8008,6 +8010,73 @@ mod tests {
         io::Read,
         time::{Duration, SystemTime},
     };
+
+    #[tokio::test]
+    async fn remote_json_until_bounds_response_body_reads() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("slow response listener");
+        let address = listener.local_addr().expect("slow response address");
+        let router = axum::Router::new().route(
+            "/slow",
+            axum::routing::get(|| async {
+                let body = axum::body::Body::from_stream(futures_util::stream::pending::<
+                    Result<bytes::Bytes, std::convert::Infallible>,
+                >());
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .body(body)
+                    .expect("pending response")
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("slow response server");
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "chatgpt2api-remote-json-deadline-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("remote JSON deadline directory");
+        let accounts_path = root.join("accounts.json");
+        std::fs::write(&accounts_path, "[]").expect("empty accounts");
+        let state = crate::AppState::new(crate::AppConfig {
+            version: "test".to_owned(),
+            auth_key: None,
+            models: Vec::new(),
+            upstream_base_url: None,
+            upstream_auth: None,
+            auth_keys_path: None,
+            models_path: None,
+            accounts_path: Some(accounts_path),
+            upstream_protocol: crate::UpstreamProtocol::ChatGpt,
+        })
+        .expect("remote JSON deadline state");
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(50);
+        let result = remote_json_until(
+            &state,
+            state.client.get(format!("http://{address}/slow")),
+            deadline,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a stalled body must respect the request deadline"
+        );
+
+        state.account_type_catalog.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        drop(state);
+        std::fs::remove_dir_all(root).expect("remote JSON deadline cleanup");
+    }
     #[test]
     fn mixed_import_results_remain_completed_when_snapshot_saved() {
         assert_eq!(super::import_job_status(1_368, true), "completed");
