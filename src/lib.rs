@@ -5438,7 +5438,12 @@ async fn refresh_accounts_now_with_deadline(
         active_tokens.insert(token.clone());
         let request_state = state.clone();
         active.push(Box::pin(async move {
-            let result = refresh_account_with_source_if_expiring(&request_state, &raw).await;
+            let result = tokio::time::timeout(
+                ACCOUNT_REFRESH_ACCOUNT_TIMEOUT,
+                refresh_account_with_source_if_expiring(&request_state, &raw),
+            )
+            .await
+            .unwrap_or(Err("refresh_timeout"));
             (token, account_known, result)
         }));
     }
@@ -5475,7 +5480,12 @@ async fn refresh_accounts_now_with_deadline(
                 )
                 .await
                 .unwrap_or(Err("refresh_deadline")),
-                None => refresh_invalid_account_from_import_source(state, &token).await,
+                None => tokio::time::timeout(
+                    ACCOUNT_REFRESH_ACCOUNT_TIMEOUT,
+                    refresh_invalid_account_from_import_source(state, &token),
+                )
+                .await
+                .unwrap_or(Err("source_refresh_timeout")),
             };
             match recovery {
                 Ok(Some(updated)) => result = Ok(updated),
@@ -20944,6 +20954,7 @@ const ACCOUNT_TYPE_MODEL_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const ACCOUNT_TYPE_MODEL_REFRESH_DEADLINE: Duration = Duration::from_secs(90);
 const ACCOUNT_TYPE_REFRESH_CONCURRENCY: usize = 4;
 const ACCOUNT_REFRESH_CONCURRENCY: usize = 10;
+const ACCOUNT_REFRESH_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(180);
 const ACCOUNT_REFRESH_PERSIST_BATCH: usize = 32;
 const PUBLIC_IMAGE_QUOTA_REFRESH_DEADLINE: Duration = Duration::from_secs(8);
 type AccountRefreshFuture =
