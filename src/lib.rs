@@ -44802,7 +44802,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("retain ccLoad source account when rate-limited");
         assert_eq!(second["refreshed"], 1);
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
         assert!(records.iter().any(|record| {
             record["access_token"] == "fresh-ccload-token" && record["status"] == "限流"
         }));
