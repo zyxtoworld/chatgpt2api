@@ -44627,20 +44627,37 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("expired rate-limited token claims"),
         );
         let rate_limited_old_token = format!("e30.{rate_limited_expired_payload}.signature");
+        let expired_at = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .saturating_sub(60);
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expired_at},"sub":"user-1"}}"#));
+        let mismatch_payload =
+            URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expired_at},"sub":"user-2"}}"#));
+        let old_token = format!("e30.{payload}.signature");
+        let mismatch_token = format!("e30.{mismatch_payload}.signature");
+        let editor_old_token = old_token.clone();
+        let editor_mismatch_token = mismatch_token.clone();
         let ccload_login = post(|Json(payload): Json<Value>| async move {
             assert_eq!(payload["password"], "cc-password");
             Json(json!({"success":true,"data":{"token":"cc-admin","role":"admin"}}))
         });
         let editor_rate_limited_token = rate_limited_token.clone();
+        let editor_rotated_token = "fresh-editor-token".to_owned();
+        let editor_rotated_token_for_route = editor_rotated_token.clone();
         let ccload_editor = get(move |AxumPath(id): AxumPath<String>| {
             let editor_rate_limited_token = editor_rate_limited_token.clone();
+            let editor_old_token = editor_old_token.clone();
+            let editor_mismatch_token = editor_mismatch_token.clone();
+            let editor_rotated_token = editor_rotated_token_for_route.clone();
             async move {
                 let channel_id = id.parse::<u64>().expect("numeric channel id");
-                assert!((7..=9).contains(&channel_id));
-                let access_token = if channel_id == 9 {
-                    editor_rate_limited_token
-                } else {
-                    "stale-editor-token".to_owned()
+                assert!((7..=10).contains(&channel_id));
+                let access_token = match channel_id {
+                    7 => editor_old_token,
+                    8 => editor_mismatch_token,
+                    9 => editor_rate_limited_token,
+                    10 => editor_rotated_token,
+                    _ => unreachable!(),
                 };
                 Json(json!({"success":true,"data":{
                     "channel":{"id":channel_id,"enabled":true,"auth_type":"codex_oauth"},
@@ -44648,8 +44665,11 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                 }}))
             }
         });
-        let ccload_refresh = post(
-            move |AxumPath(id): AxumPath<String>, headers: HeaderMap| async move {
+        let refresh_call_count = Arc::new(AtomicUsize::new(0));
+        let refresh_call_count_for_route = refresh_call_count.clone();
+        let ccload_refresh = post(move |AxumPath(id): AxumPath<String>, headers: HeaderMap| {
+            let refresh_call_count = refresh_call_count_for_route.clone();
+            async move {
                 assert_eq!(
                     headers
                         .get(header::AUTHORIZATION)
@@ -44657,6 +44677,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     Some("Bearer cc-admin"),
                 );
                 let channel_id = id.parse::<u64>().expect("numeric channel id");
+                refresh_call_count.fetch_add(1, Ordering::SeqCst);
                 if channel_id == 9 {
                     return StatusCode::NOT_FOUND.into_response();
                 }
@@ -44665,8 +44686,8 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     "oauth_credential":{"access_token":"fresh-ccload-token"}
                 }}))
                 .into_response()
-            },
-        );
+            }
+        });
         let me_rate_limited_token = rate_limited_token.clone();
         let me = get(move |headers: HeaderMap| {
             let me_rate_limited_token = me_rate_limited_token.clone();
@@ -44675,7 +44696,9 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     .get(header::AUTHORIZATION)
                     .and_then(|value| value.to_str().ok());
                 let expected_rate_limited = format!("Bearer {me_rate_limited_token}");
-                if authorization == Some("Bearer fresh-ccload-token") {
+                if authorization == Some("Bearer fresh-ccload-token")
+                    || authorization == Some("Bearer fresh-editor-token")
+                {
                     Json(json!({"id":"user-1","email":"cc@example.test"})).into_response()
                 } else if authorization == Some(expected_rate_limited.as_str()) {
                     StatusCode::TOO_MANY_REQUESTS.into_response()
@@ -44696,6 +44719,8 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     || authorization == Some(expected_rate_limited.as_str())
                 {
                     StatusCode::TOO_MANY_REQUESTS.into_response()
+                } else if authorization == Some("Bearer fresh-editor-token") {
+                    Json(json!({"limits_progress":[]})).into_response()
                 } else {
                     StatusCode::UNAUTHORIZED.into_response()
                 }
@@ -44709,7 +44734,9 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     .get(header::AUTHORIZATION)
                     .and_then(|value| value.to_str().ok());
                 let expected_rate_limited = format!("Bearer {check_rate_limited_token}");
-                if authorization == Some("Bearer fresh-ccload-token") {
+                if authorization == Some("Bearer fresh-ccload-token")
+                    || authorization == Some("Bearer fresh-editor-token")
+                {
                     Json(json!({"accounts":{"default":{"account":{
                         "account_id":"account-1","plan_type":"pro"
                     }}}}))
@@ -44748,16 +44775,9 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("ccLoad rate-limit mock server");
         });
 
+        let rotated_old_token = format!("e30.{payload}.rotated-signature");
         let account_path = account_snapshot_path("ccload-rate-limited-token-rotation");
         let data_dir = account_path.parent().expect("account data directory");
-        let expired_at = time::OffsetDateTime::now_utc()
-            .unix_timestamp()
-            .saturating_sub(60);
-        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expired_at},"sub":"user-1"}}"#));
-        let mismatch_payload =
-            URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{expired_at},"sub":"user-2"}}"#));
-        let old_token = format!("e30.{payload}.signature");
-        let mismatch_token = format!("e30.{mismatch_payload}.signature");
         fs::write(
             &account_path,
             serde_json::to_vec(&json!([
@@ -44794,7 +44814,18 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     "type": "pro",
                     "source_type": "codex",
                     "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"9"}
-                }
+                },
+                {
+                    "access_token": rotated_old_token,
+                    "status": "异常",
+                    "quota": 0,
+                    "email": "cc@example.test",
+                    "user_id": "user-1",
+                    "chatgpt_account_id": "account-1",
+                    "type": "pro",
+                    "source_type": "codex",
+                    "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"10"}
+                },
             ]))
             .expect("ccLoad expired-account fixtures"),
         )
@@ -44833,7 +44864,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("rotate expired ccLoad token despite quota 429");
         assert_eq!(first["refreshed"], 1);
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 4);
         let limited = records
             .iter()
             .find(|record| record["access_token"] == "fresh-ccload-token")
@@ -44870,12 +44901,23 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                 .any(|record| record["access_token"] == mismatch_token)
         );
 
+        let rotated = refresh_accounts_now(&state, &[rotated_old_token], None)
+            .await
+            .expect("use a CCLoad editor token that already rotated");
+        assert_eq!(rotated["refreshed"], 1);
+        let rotated_records = state.account_store.raw_records();
+        assert!(rotated_records.iter().any(|record| {
+            record["access_token"] == "fresh-editor-token"
+                && record["_import_source"]["item_id"] == "10"
+        }));
+        assert_eq!(refresh_call_count.load(Ordering::SeqCst), 3);
+
         let second = refresh_accounts_now(&state, &["fresh-ccload-token".to_owned()], None)
             .await
             .expect("retain ccLoad source account when rate-limited");
         assert_eq!(second["refreshed"], 1);
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 4);
         assert!(records.iter().any(|record| {
             record["access_token"] == "fresh-ccload-token" && record["status"] == "限流"
         }));

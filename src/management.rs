@@ -4584,6 +4584,14 @@ pub(super) async fn refresh_import_source_access_token(
                     .and_then(|data| data.get("oauth_credential")),
             )
             .ok_or("source_unavailable")?;
+            if account
+                .get("access_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(editor_credential.as_str())
+            {
+                return Ok(Some(editor_credential));
+            }
             let refresh_url = format!("{base}/admin/channels/{item_id}/codex-credential/refresh");
             let refreshed = remote_json_until(
                 state,
