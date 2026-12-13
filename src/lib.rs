@@ -4244,13 +4244,13 @@ async fn refresh_access_token_account(
     state: &AppState,
     raw: &Value,
 ) -> Result<Value, &'static str> {
-    refresh_access_token_account_with_emulation(state, raw, None).await
+    refresh_access_token_account_with_transport(state, raw, false).await
 }
 
-async fn refresh_access_token_account_with_emulation(
+async fn refresh_access_token_account_with_transport(
     state: &AppState,
     raw: &Value,
-    tls_emulation: Option<wreq_util::Profile>,
+    standard_http1: bool,
 ) -> Result<Value, &'static str> {
     let token = account_token(raw).ok_or("invalid_account")?;
     let account_proxy = raw
@@ -4276,12 +4276,22 @@ async fn refresh_access_token_account_with_emulation(
         false,
         false,
     );
-    let client = upstream_client_for_profile_with_timeout_and_emulation(
-        &profile,
-        Duration::from_secs(120),
-        tls_emulation.unwrap_or_else(|| context.tls_emulation()),
-    )
-    .unwrap_or_else(|_| state.client.clone());
+    let client = if standard_http1 && profile.proxy_url.is_none() {
+        Client::builder()
+            .timeout(Duration::from_secs(120))
+            .no_proxy()
+            .http1_only()
+            .cookie_store(true)
+            .build()
+            .unwrap_or_else(|_| state.client.clone())
+    } else {
+        upstream_client_for_profile_with_timeout_and_emulation(
+            &profile,
+            Duration::from_secs(120),
+            context.tls_emulation(),
+        )
+        .unwrap_or_else(|_| state.client.clone())
+    };
     let (me_result, init_result, account_check_result) = tokio::join!(
         account_upstream_json_at_with_client(
             state,
@@ -6552,15 +6562,11 @@ async fn refresh_invalid_account_from_import_source(
     }
     let mut candidate = current.clone();
     candidate["access_token"] = Value::String(new_token);
-    // Native account headers advertise Edge 143; match that TLS profile when
-    // validating a replacement read from CCLoad's authenticated editor.
+    // The source token succeeds over the direct HTTP/1.1 probe while Chromium
+    // TLS/H2 impersonation rejects it; keep the same headers but use HTTP/1.1.
     let ccload_source = account_pool::account_is_ccload_import(&current);
-    let updated = refresh_access_token_account_with_emulation(
-        state,
-        &candidate,
-        ccload_source.then_some(wreq_util::Emulation::Edge143),
-    )
-    .await?;
+    let updated =
+        refresh_access_token_account_with_transport(state, &candidate, ccload_source).await?;
     for key in ["chatgpt_account_id", "account_id", "user_id"] {
         let old_identity = current
             .get(key)
