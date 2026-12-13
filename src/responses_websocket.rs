@@ -990,6 +990,12 @@ fn credential_key(lease: &super::AccountLease) -> CredentialKey {
         .proxy_url()
         .map(ToOwned::to_owned)
         .or_else(configured_upstream_proxy)
+        .or_else(|| {
+            lease
+                .is_ccload_import()
+                .then(super::proxy_service::system_https_proxy_url)
+                .flatten()
+        })
         .unwrap_or_default();
     CredentialKey {
         token: lease.token().to_owned(),

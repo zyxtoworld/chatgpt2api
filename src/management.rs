@@ -4953,6 +4953,7 @@ async fn load_ccload_channel_models(
                 "access_token": access,
                 "type": account_type.clone(),
                 "chatgpt_account_id": account_id,
+                "_import_source": {"kind": "ccload", "server_id": server_id, "item_id": id},
             });
             let refresh = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
@@ -4979,6 +4980,7 @@ async fn load_ccload_channel_models(
                     &access,
                     account_id.as_deref(),
                     account_proxy,
+                    true,
                     deadline,
                     None,
                 )
@@ -5389,6 +5391,8 @@ async fn execute_ccload_import(
             .and_then(Value::as_str)
             .or_else(|| candidate.get("proxy").and_then(Value::as_str))
             .map(ToOwned::to_owned);
+        let ccload_import = super::account_pool::account_is_ccload_import(&current)
+            || super::account_pool::account_is_ccload_import(candidate);
         let request_state = state.clone();
         let token = token.to_owned();
         let batch = batch_stats.clone();
@@ -5399,6 +5403,7 @@ async fn execute_ccload_import(
                 &token,
                 account_id.as_deref(),
                 account_proxy.as_deref(),
+                ccload_import,
                 deadline,
                 Some(batch),
             )

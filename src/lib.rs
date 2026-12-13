@@ -244,9 +244,12 @@ fn upstream_client_for_profile_with_timeout_and_emulation(
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout);
     if !profile.proxy_url.is_empty() {
-        let Ok(proxy) = reqwest::Proxy::all(&profile.proxy_url) else {
+        let Ok(mut proxy) = reqwest::Proxy::all(&profile.proxy_url) else {
             return Ok(fail_closed_proxy_client());
         };
+        if profile.proxy_source == "system_environment" {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_env());
+        }
         builder = builder.proxy(proxy);
     }
     if profile.skip_ssl_verify {
@@ -292,8 +295,16 @@ fn native_chat_proxy_profile(
     runtime: &Value,
     account_proxy: Option<&str>,
     legacy_proxy: Option<&str>,
+    ccload_import: bool,
 ) -> ProxyProfile {
-    proxy_service::profile_from_runtime(runtime, account_proxy, None, legacy_proxy, false, false)
+    proxy_service::profile_from_runtime_for_account(
+        runtime,
+        account_proxy,
+        legacy_proxy,
+        ccload_import,
+        false,
+        false,
+    )
 }
 
 fn native_chat_upstream_client(state: &AppState, lease: Option<&AccountLease>) -> Client {
@@ -302,6 +313,7 @@ fn native_chat_upstream_client(state: &AppState, lease: Option<&AccountLease>) -
         &proxy_runtime_value(state),
         lease.and_then(AccountLease::proxy_url),
         Some(&legacy_proxy),
+        lease.is_some_and(AccountLease::is_ccload_import),
     );
     upstream_client_for_profile_with_timeout_and_emulation(
         &profile,
@@ -325,11 +337,11 @@ fn upstream_client_for_lease_with_timeout(
 ) -> Client {
     let runtime = proxy_runtime_value(state);
     let legacy_proxy = legacy_global_proxy_url(state);
-    let profile = proxy_service::profile_from_runtime(
+    let profile = proxy_service::profile_from_runtime_for_account(
         &runtime,
         lease.proxy_url(),
-        None,
         Some(&legacy_proxy),
+        lease.is_ccload_import(),
         resource,
         false,
     );
@@ -343,11 +355,11 @@ fn upstream_client_for_account_proxy(
     resource: bool,
 ) -> Client {
     let legacy_proxy = legacy_global_proxy_url(state);
-    let profile = proxy_service::profile_from_runtime(
+    let profile = proxy_service::profile_from_runtime_for_account(
         &proxy_runtime_value(state),
         lease.proxy_url(),
-        None,
         Some(&legacy_proxy),
+        lease.is_ccload_import(),
         resource,
         false,
     );
@@ -4244,14 +4256,6 @@ async fn refresh_access_token_account(
     state: &AppState,
     raw: &Value,
 ) -> Result<Value, &'static str> {
-    refresh_access_token_account_with_transport(state, raw, false).await
-}
-
-async fn refresh_access_token_account_with_transport(
-    state: &AppState,
-    raw: &Value,
-    standard_http1: bool,
-) -> Result<Value, &'static str> {
     let token = account_token(raw).ok_or("invalid_account")?;
     let account_proxy = raw
         .get("proxy")
@@ -4268,30 +4272,20 @@ async fn refresh_access_token_account_with_transport(
         UpstreamProtocol::OpenAi => "https://chatgpt.com",
     };
     let legacy_proxy = legacy_global_proxy_url(state);
-    let profile = proxy_service::profile_from_runtime(
+    let profile = proxy_service::profile_from_runtime_for_account(
         &proxy_runtime_value(state),
         account_proxy,
-        None,
         Some(&legacy_proxy),
+        account_pool::account_is_ccload_import(raw),
         false,
         false,
     );
-    let client = if standard_http1 && profile.proxy_url.is_empty() {
-        Client::builder()
-            .timeout(Duration::from_secs(120))
-            .no_proxy()
-            .http1_only()
-            .cookie_store(true)
-            .build()
-            .unwrap_or_else(|_| state.client.clone())
-    } else {
-        upstream_client_for_profile_with_timeout_and_emulation(
-            &profile,
-            Duration::from_secs(120),
-            context.tls_emulation(),
-        )
-        .unwrap_or_else(|_| state.client.clone())
-    };
+    let client = upstream_client_for_profile_with_timeout_and_emulation(
+        &profile,
+        Duration::from_secs(120),
+        context.tls_emulation(),
+    )
+    .unwrap_or_else(|_| state.client.clone());
     let (me_result, init_result, account_check_result) = tokio::join!(
         account_upstream_json_at_with_client(
             state,
@@ -5562,7 +5556,12 @@ async fn refresh_accounts_now_with_deadline(
             active_tokens.insert(token.clone());
             let request_state = state.clone();
             active.push(Box::pin(async move {
-                let result = refresh_account_with_source_if_expiring(&request_state, &raw).await;
+                let result = tokio::time::timeout(
+                    ACCOUNT_REFRESH_ACCOUNT_TIMEOUT,
+                    refresh_account_with_source_if_expiring(&request_state, &raw),
+                )
+                .await
+                .unwrap_or(Err("refresh_timeout"));
                 (token, account_known, result)
             }));
         }
@@ -6562,11 +6561,7 @@ async fn refresh_invalid_account_from_import_source(
     }
     let mut candidate = current.clone();
     candidate["access_token"] = Value::String(new_token);
-    // The source token succeeds over the direct HTTP/1.1 probe while Chromium
-    // TLS/H2 impersonation rejects it; keep the same headers but use HTTP/1.1.
-    let ccload_source = account_pool::account_is_ccload_import(&current);
-    let updated =
-        refresh_access_token_account_with_transport(state, &candidate, ccload_source).await?;
+    let updated = refresh_access_token_account(state, &candidate).await?;
     for key in ["chatgpt_account_id", "account_id", "user_id"] {
         let old_identity = current
             .get(key)
@@ -21393,13 +21388,15 @@ pub(crate) async fn fetch_imported_account_model_catalog(
     token: &str,
     account_id: Option<&str>,
     account_proxy: Option<&str>,
+    ccload_import: bool,
     deadline: Instant,
     batch: Option<Arc<ImportedModelCatalogBatchStats>>,
 ) -> Option<Vec<PublicModel>> {
     let base_url = state.config.upstream_base_url.as_deref()?;
-    let (client, _) = state
-        .account_type_catalog
-        .model_catalog_client(account_proxy, Some(token));
+    let (client, _) =
+        state
+            .account_type_catalog
+            .model_catalog_client(account_proxy, Some(token), ccload_import);
     fetch_imported_model_catalog_request(ImportedModelCatalogRequest {
         cache: state.imported_model_catalog.clone(),
         client,
@@ -21847,6 +21844,7 @@ impl AccountTypeCatalog {
         &self,
         account_proxy: Option<&str>,
         account_token: Option<&str>,
+        ccload_import: bool,
     ) -> (Client, String) {
         let config = fs::read(self.config_path.as_ref())
             .ok()
@@ -21856,22 +21854,26 @@ impl AccountTypeCatalog {
             .get("proxy_runtime")
             .map(|value| normalize_proxy_runtime(Some(value), false))
             .unwrap_or_else(config::proxy_runtime_defaults_from_environment);
-        let profile = proxy_service::profile_from_runtime(
+        let account_record = account_token.and_then(|token| {
+            self.account_store
+                .records()
+                .into_iter()
+                .find(|record| record.token == token)
+        });
+        let profile = proxy_service::profile_from_runtime_for_account(
             &runtime,
             account_proxy,
-            None,
             config.get("proxy").and_then(Value::as_str),
+            ccload_import
+                || account_record
+                    .as_ref()
+                    .is_some_and(|record| account_pool::account_is_ccload_import(&record.raw)),
             false,
             false,
         );
-        let emulation = account_token
-            .and_then(|token| {
-                self.account_store
-                    .records()
-                    .into_iter()
-                    .find(|record| record.token == token)
-                    .map(|record| NativeRequestContext::for_account(&record.raw).tls_emulation())
-            })
+        let emulation = account_record
+            .as_ref()
+            .map(|record| NativeRequestContext::for_account(&record.raw).tls_emulation())
             .unwrap_or(wreq_util::Emulation::Chrome110);
         let client = upstream_client_for_profile_with_timeout_and_emulation(
             &profile,

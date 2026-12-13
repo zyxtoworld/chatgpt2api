@@ -245,6 +245,10 @@ impl AccountLease {
             .map(str::trim)
             .filter(|value| !value.is_empty())
     }
+
+    pub(super) fn is_ccload_import(&self) -> bool {
+        account_is_ccload_import(&self.slot.record.raw)
+    }
     pub(super) fn native_request_context(&self) -> NativeRequestContext {
         NativeRequestContext::for_account(&self.slot.record.raw)
     }

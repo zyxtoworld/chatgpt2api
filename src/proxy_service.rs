@@ -22,6 +22,25 @@ pub(crate) struct ProxyProfile {
     pub(crate) reset_session_status_codes: Vec<u16>,
 }
 
+fn system_https_proxy_url_from(get: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    [
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "http_proxy",
+        "HTTP_PROXY",
+    ]
+    .into_iter()
+    .filter_map(get)
+    .map(|value| value.trim().to_owned())
+    .find(|value| !value.is_empty())
+}
+
+pub(crate) fn system_https_proxy_url() -> Option<String> {
+    system_https_proxy_url_from(&|name| std::env::var(name).ok())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClearanceBundle {
     pub(crate) target_host: String,
@@ -319,6 +338,63 @@ pub(crate) fn profile_from_runtime(
     }
 }
 
+/// CCLoad validates and serves credentials through the deployment HTTPS proxy.
+/// Keep that route for CCLoad imports only when no explicit proxy is configured.
+pub(crate) fn profile_from_runtime_for_account(
+    runtime: &Value,
+    account_proxy: Option<&str>,
+    legacy_proxy: Option<&str>,
+    ccload_import: bool,
+    resource: bool,
+    upstream: bool,
+) -> ProxyProfile {
+    profile_from_runtime_for_account_with_system_proxy(
+        runtime,
+        account_proxy,
+        legacy_proxy,
+        ccload_import,
+        resource,
+        upstream,
+        system_https_proxy_url(),
+    )
+}
+
+fn profile_from_runtime_for_account_with_system_proxy(
+    runtime: &Value,
+    account_proxy: Option<&str>,
+    legacy_proxy: Option<&str>,
+    ccload_import: bool,
+    resource: bool,
+    upstream: bool,
+    system_proxy: Option<String>,
+) -> ProxyProfile {
+    let upstream = upstream || ccload_import;
+    let profile = profile_from_runtime(
+        runtime,
+        account_proxy,
+        None,
+        legacy_proxy,
+        resource,
+        upstream,
+    );
+    if !ccload_import || !profile.proxy_url.is_empty() {
+        return profile;
+    }
+    let Some(system_proxy) = system_proxy else {
+        return profile;
+    };
+    let mut profile = profile_from_runtime(
+        runtime,
+        Some(&system_proxy),
+        None,
+        legacy_proxy,
+        resource,
+        upstream,
+    );
+    profile.proxy_source = "system_environment".to_owned();
+    profile
+}
+
 pub(crate) fn should_reset_session(profile: &ProxyProfile, status: u16) -> bool {
     profile.reset_session_status_codes.contains(&status)
 }
@@ -518,6 +594,76 @@ pub(crate) fn parse_flaresolverr_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_https_proxy_selection_prefers_https_then_all_then_http() {
+        let values = HashMap::from([
+            ("https_proxy", " https://https-proxy:8080 "),
+            ("HTTPS_PROXY", "http://upper-https-proxy:8080"),
+            ("all_proxy", "socks5h://all-proxy:1080"),
+            ("http_proxy", "http://http-proxy:3128"),
+        ]);
+        let selected =
+            system_https_proxy_url_from(&|name| values.get(name).map(|value| (*value).to_owned()));
+        assert_eq!(selected.as_deref(), Some("https://https-proxy:8080"));
+
+        let fallback = system_https_proxy_url_from(&|name| {
+            (name == "all_proxy").then(|| "socks5h://all-proxy:1080".to_owned())
+        });
+        assert_eq!(fallback.as_deref(), Some("socks5h://all-proxy:1080"));
+    }
+
+    #[test]
+    fn ccload_accounts_inherit_system_proxy_only_without_explicit_routes() {
+        let direct = json!({"enabled":false,"egress_mode":"direct"});
+        let system_proxy = Some("http://warp-internal:8080".to_owned());
+        let imported = profile_from_runtime_for_account_with_system_proxy(
+            &direct,
+            None,
+            None,
+            true,
+            false,
+            false,
+            system_proxy.clone(),
+        );
+        assert_eq!(imported.proxy_url, "http://warp-internal:8080");
+        assert_eq!(imported.proxy_source, "system_environment");
+
+        let ordinary = profile_from_runtime_for_account_with_system_proxy(
+            &direct,
+            None,
+            None,
+            false,
+            false,
+            false,
+            system_proxy.clone(),
+        );
+        assert!(ordinary.proxy_url.is_empty());
+
+        let explicit_account = profile_from_runtime_for_account_with_system_proxy(
+            &direct,
+            Some("http://account-proxy:9000"),
+            None,
+            true,
+            false,
+            false,
+            system_proxy,
+        );
+        assert_eq!(explicit_account.proxy_url, "http://account-proxy:9000");
+        assert_eq!(explicit_account.proxy_source, "account");
+
+        let configured_runtime = profile_from_runtime_for_account_with_system_proxy(
+            &json!({"enabled":true,"egress_mode":"single_proxy","proxy_url":"http://runtime-proxy:9001"}),
+            None,
+            None,
+            true,
+            false,
+            false,
+            Some("http://warp-internal:8080".to_owned()),
+        );
+        assert_eq!(configured_runtime.proxy_url, "http://runtime-proxy:9001");
+        assert_eq!(configured_runtime.proxy_source, "runtime");
+    }
 
     #[tokio::test]
     async fn clearance_flight_waiters_observe_completion_before_and_after_wait_registration() {
