@@ -4276,7 +4276,7 @@ async fn refresh_access_token_account_with_transport(
         false,
         false,
     );
-    let client = if standard_http1 && profile.proxy_url.is_none() {
+    let client = if standard_http1 && profile.proxy_url.is_empty() {
         Client::builder()
             .timeout(Duration::from_secs(120))
             .no_proxy()
