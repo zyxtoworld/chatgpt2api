@@ -5139,12 +5139,22 @@ fn account_refresh_interval(state: &AppState) -> Duration {
 const ACCOUNT_REFRESH_WATCHER_RECOVERY_BATCH: usize = 64;
 const ACCOUNT_REFRESH_WATCHER_RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
+fn is_ccload_import_account(record: &Value) -> bool {
+    record
+        .get("_import_source")
+        .and_then(Value::as_object)
+        .and_then(|source| source.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("ccload")
+}
+
 fn account_watcher_tokens_from_records(records: &[Value]) -> (Vec<String>, bool) {
     let mut recovery_tokens = records
         .iter()
         .filter(|record| {
             record.get("status").and_then(Value::as_str) == Some("异常")
-                && account_pool::account_import_source_key(record).is_some()
+                && is_ccload_import_account(record)
         })
         .filter_map(|record| {
             let token = account_token(record)?;
@@ -5589,12 +5599,7 @@ async fn refresh_accounts_now_with_deadline(
                 if code != "tls_error" {
                     errors.push(refresh_error_value(&token, code));
                 }
-                if account_known
-                    && (code == "invalid_token"
-                        || current_account.as_ref().is_some_and(|account| {
-                            account_pool::account_import_source_key(account).is_some()
-                        }))
-                {
+                if account_known && code == "invalid_token" {
                     invalid_tokens.push((token.clone(), code));
                 }
             }
@@ -6579,7 +6584,7 @@ async fn refresh_account_with_source_if_expiring(
 ) -> Result<Value, &'static str> {
     let token = account_token(account).ok_or("invalid_account")?;
     let abnormal_import = account.get("status").and_then(Value::as_str) == Some("异常")
-        && account_pool::account_import_source_key(account).is_some();
+        && is_ccload_import_account(account);
     if abnormal_import {
         let recovery = tokio::time::timeout(
             Duration::from_secs(120),
@@ -6613,7 +6618,7 @@ async fn refresh_account_with_source_if_expiring(
                     .saturating_add(300)
         });
     if expiring_soon
-        && account_pool::account_import_source_key(account).is_some()
+        && is_ccload_import_account(account)
         && let Ok(Ok(Some(updated))) = tokio::time::timeout(
             Duration::from_secs(120),
             refresh_invalid_account_from_import_source(state, &token),
@@ -36448,6 +36453,11 @@ mod tests {
             "access_token":"unrelated-normal-token",
             "status":"正常"
         }));
+        records.push(json!({
+            "access_token":"other-source-invalid-token",
+            "status":"异常",
+            "_import_source":{"kind":"sub2api","server_id":"other","item_id":"99"}
+        }));
 
         let (retry_tokens, recovery_pending) = account_watcher_tokens_from_records(&records);
         assert!(recovery_pending);
@@ -36458,6 +36468,7 @@ mod tests {
             ACCOUNT_REFRESH_WATCHER_RECOVERY_BATCH
         )));
         assert!(!retry_tokens.contains(&"unrelated-normal-token".to_owned()));
+        assert!(!retry_tokens.contains(&"other-source-invalid-token".to_owned()));
 
         let make_token = |expires_at| {
             let payload = URL_SAFE_NO_PAD
