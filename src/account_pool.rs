@@ -1326,64 +1326,47 @@ impl AccountStore {
         old_token: &str,
         mut updated: serde_json::Value,
     ) -> Result<bool, ApiError> {
-        self.mutate_raw(|records| {
-            let updated_token =
-                account_payload_token(&updated).ok_or_else(ApiError::invalid_request)?;
-            if updated_token != old_token
-                && records.iter().any(|item| {
-                    item.get("access_token")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        == Some(updated_token.as_str())
+        if self.backend.is_none() {
+            return self
+                .mutate_raw(|records| {
+                    update_refreshed_account_in_records(records, old_token, &mut updated)
                 })
-            {
-                return Err(ApiError::invalid_request());
-            }
-            let Some(index) = records
-                .iter()
-                .position(|item| account_payload_token(item).as_deref() == Some(old_token))
-            else {
+                .await;
+        }
+
+        let _mutation_guard = self.mutation_gate.lock().await;
+        let _reload_guard = self.reload_gate.lock().await;
+        if !self.reload().await {
+            return Err(ApiError::unavailable());
+        }
+        for attempt in 0..8 {
+            let expected_fingerprint = self
+                .snapshot
+                .read()
+                .expect("account snapshot lock")
+                .fingerprint;
+            let mut records = self.raw_records();
+            if !update_refreshed_account_in_records(&mut records, old_token, &mut updated)? {
                 return Ok(false);
-            };
-            let target = &mut records[index];
-            if let Some(object) = updated.as_object_mut() {
-                object.remove("success");
-                object.remove("fail");
             }
-            let mut merged = merge_account_values(target, &updated);
-            merged["access_token"] = serde_json::Value::String(updated_token);
-            if let Some(updated_object) = updated.as_object()
-                && updated_object
-                    .get("status")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some()
+            match self
+                .replace_raw_locked(
+                    serde_json::Value::Array(records),
+                    expected_fingerprint,
+                    None,
+                )
+                .await
             {
-                for key in ["quota", "limits_progress", "restore_at", "invalid_count"] {
-                    if let Some(value) = updated_object.get(key) {
-                        merged
-                            .as_object_mut()
-                            .expect("merged account object")
-                            .insert(key.to_owned(), value.clone());
+                Ok(()) => return Ok(true),
+                Err(StorageError::Conflict) if attempt + 1 < 8 => {
+                    if !self.reload_backend_fresh().await {
+                        return Err(ApiError::unavailable());
                     }
                 }
-                if let Some(status) = updated_object.get("status") {
-                    merged["status"] = status.clone();
-                }
-                for key in [
-                    "last_invalid_at",
-                    "last_refresh_error",
-                    "last_refresh_error_at",
-                ] {
-                    merged
-                        .as_object_mut()
-                        .expect("merged account object")
-                        .remove(key);
-                }
+                Err(_) => return Err(ApiError::unavailable()),
             }
-            *target = merged;
-            Ok(true)
-        })
-        .await
+        }
+        Err(ApiError::unavailable())
     }
 
     pub(super) async fn mark_refresh_failed(
@@ -1460,16 +1443,21 @@ impl AccountStore {
                         .cumulative_total
                 }
             };
-            let saved = match backend
-                .save_accounts(expected_fingerprint, records, cumulative_total)
-                .await
+            let saved = match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                backend.save_accounts(expected_fingerprint, records, cumulative_total),
+            )
+            .await
             {
-                Ok(saved) => saved,
-                Err(StorageError::Conflict) => return Err(StorageError::Conflict),
-                Err(error) => {
+                Ok(Ok(saved)) => saved,
+                Ok(Err(StorageError::Conflict)) => return Err(StorageError::Conflict),
+                Ok(Err(error)) => {
                     self.invalidate();
                     return Err(error);
                 }
+                // The backend may have committed before the reply stalled. Keep
+                // the cached revision so the next CAS can reconcile that ambiguity.
+                Err(_) => return Err(StorageError::Unavailable),
             };
             let (accounts, fingerprint, cumulative_total) =
                 parse_backend_snapshot(saved).map_err(|_| {
@@ -1589,6 +1577,67 @@ impl AccountStore {
         };
         !slot.fail_usage_marker.swap(true, Ordering::AcqRel)
     }
+}
+
+fn update_refreshed_account_in_records(
+    records: &mut Vec<serde_json::Value>,
+    old_token: &str,
+    updated: &mut serde_json::Value,
+) -> Result<bool, ApiError> {
+    let updated_token = account_payload_token(updated).ok_or_else(ApiError::invalid_request)?;
+    if updated_token != old_token
+        && records.iter().any(|item| {
+            item.get("access_token")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                == Some(updated_token.as_str())
+        })
+    {
+        return Err(ApiError::invalid_request());
+    }
+    let Some(index) = records
+        .iter()
+        .position(|item| account_payload_token(item).as_deref() == Some(old_token))
+    else {
+        return Ok(false);
+    };
+    let target = &mut records[index];
+    if let Some(object) = updated.as_object_mut() {
+        object.remove("success");
+        object.remove("fail");
+    }
+    let mut merged = merge_account_values(target, updated);
+    merged["access_token"] = serde_json::Value::String(updated_token);
+    if let Some(updated_object) = updated.as_object()
+        && updated_object
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+    {
+        for key in ["quota", "limits_progress", "restore_at", "invalid_count"] {
+            if let Some(value) = updated_object.get(key) {
+                merged
+                    .as_object_mut()
+                    .expect("merged account object")
+                    .insert(key.to_owned(), value.clone());
+            }
+        }
+        if let Some(status) = updated_object.get("status") {
+            merged["status"] = status.clone();
+        }
+        for key in [
+            "last_invalid_at",
+            "last_refresh_error",
+            "last_refresh_error_at",
+        ] {
+            merged
+                .as_object_mut()
+                .expect("merged account object")
+                .remove(key);
+        }
+    }
+    *target = merged;
+    Ok(true)
 }
 
 fn compact_account_records_for_write(

@@ -6103,6 +6103,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refreshed_account_write_retries_backend_revision_conflicts() {
+        let db_path = database_path("refresh-account-revision-conflict");
+        let backend = Arc::new(
+            StorageBackend::connect_database(&sqlite_url(&db_path))
+                .await
+                .expect("database backend"),
+        );
+        let initial = backend.load_accounts().await.expect("initial accounts");
+        backend
+            .save_accounts(
+                initial.revision,
+                vec![serde_json::json!({
+                    "access_token":"old-token",
+                    "status":"异常",
+                    "source_type":"codex",
+                    "_import_source":{"kind":"ccload","server_id":"cc","item_id":"7"}
+                })],
+                1,
+            )
+            .await
+            .expect("seed account");
+        let store = crate::account_pool::AccountStore::load_backend(backend.clone())
+            .await
+            .expect("database account store");
+
+        let external = backend.load_accounts().await.expect("external snapshot");
+        backend
+            .save_accounts(
+                external.revision,
+                vec![serde_json::json!({
+                    "access_token":"old-token",
+                    "status":"异常",
+                    "user_edit":"preserved",
+                    "source_type":"codex",
+                    "_import_source":{"kind":"ccload","server_id":"cc","item_id":"7"}
+                })],
+                1,
+            )
+            .await
+            .expect("concurrent account edit");
+
+        assert!(store
+            .update_refreshed_account(
+                "old-token",
+                serde_json::json!({"access_token":"fresh-token","status":"正常","invalid_count":0}),
+            )
+            .await
+            .expect("refresh retries stale backend revision"));
+        let persisted = backend.load_accounts().await.expect("persisted refresh");
+        assert_eq!(persisted.records.len(), 1);
+        assert_eq!(persisted.records[0]["access_token"], "fresh-token");
+        assert_eq!(persisted.records[0]["status"], "正常");
+        assert_eq!(persisted.records[0]["user_edit"], "preserved");
+
+        drop(store);
+        backend.close().await;
+        fs::remove_dir_all(db_path.parent().expect("database parent")).expect("database cleanup");
+    }
+
+    #[tokio::test]
     async fn account_import_updates_cumulative_total_only_for_new_identities() {
         let db_path = database_path("import-cumulative-database");
         let backend = Arc::new(

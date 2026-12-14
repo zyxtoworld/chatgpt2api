@@ -5136,19 +5136,63 @@ fn account_refresh_interval(state: &AppState) -> Duration {
     Duration::from_secs(minutes.saturating_mul(60))
 }
 
-fn account_watcher_tokens(state: &AppState) -> Vec<String> {
-    state
-        .account_store
-        .raw_records()
-        .into_iter()
+const ACCOUNT_REFRESH_WATCHER_RECOVERY_BATCH: usize = 64;
+const ACCOUNT_REFRESH_WATCHER_RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
+
+fn account_watcher_tokens_from_records(records: &[Value]) -> (Vec<String>, bool) {
+    let mut recovery_tokens = records
+        .iter()
         .filter(|record| {
-            let status = record.get("status").and_then(Value::as_str);
-            matches!(status, None | Some("正常") | Some("限流"))
-                || (status == Some("异常")
-                    && account_pool::account_import_source_key(record).is_some())
+            record.get("status").and_then(Value::as_str) == Some("异常")
+                && account_pool::account_import_source_key(record).is_some()
         })
-        .filter_map(|record| account_token(&record))
-        .collect()
+        .filter_map(|record| {
+            let token = account_token(record)?;
+            let last_error_at = record
+                .get("last_refresh_error_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Some((last_error_at, token))
+        })
+        .collect::<Vec<_>>();
+    if !recovery_tokens.is_empty() {
+        recovery_tokens.sort_unstable();
+        return (
+            recovery_tokens
+                .into_iter()
+                .take(ACCOUNT_REFRESH_WATCHER_RECOVERY_BATCH)
+                .map(|(_, token)| token)
+                .collect(),
+            true,
+        );
+    }
+
+    let refresh_before = time::OffsetDateTime::now_utc()
+        .unix_timestamp()
+        .saturating_add(300);
+    let tokens = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.get("status").and_then(Value::as_str),
+                None | Some("正常") | Some("限流")
+            )
+        })
+        .filter_map(|record| {
+            let token = account_token(record)?;
+            let expires_at = jwt_payload(&token).get("exp").and_then(Value::as_i64);
+            expires_at
+                .is_none_or(|expires_at| expires_at <= refresh_before)
+                .then_some(token)
+        })
+        .collect();
+    (tokens, false)
+}
+
+fn account_watcher_tokens(state: &AppState) -> (Vec<String>, bool) {
+    let records = state.account_store.raw_records();
+    account_watcher_tokens_from_records(&records)
 }
 
 /// Match the v1.7 account watcher for the access-token-only runtime.  The
@@ -5159,13 +5203,18 @@ async fn account_refresh_watcher(state: AppState, mut shutdown: watch::Receiver<
         if *shutdown.borrow() {
             return;
         }
-        let tokens = account_watcher_tokens(&state);
+        let (tokens, recovery_pending) = account_watcher_tokens(&state);
         if !tokens.is_empty() {
             let _ = refresh_accounts_now(&state, &tokens, None).await;
         }
+        let interval = if recovery_pending {
+            ACCOUNT_REFRESH_WATCHER_RECOVERY_INTERVAL
+        } else {
+            account_refresh_interval(&state).min(Duration::from_secs(300))
+        };
         tokio::select! {
             _ = shutdown.changed() => return,
-            _ = tokio::time::sleep(account_refresh_interval(&state)) => {}
+            _ = tokio::time::sleep(interval) => {}
         }
     }
 }
@@ -5525,7 +5574,11 @@ async fn refresh_accounts_now_with_deadline(
         match result {
             Ok(updated) => {
                 if account_known {
-                    updated_records.push((token.clone(), updated));
+                    // Source rotation persists before returning; skip the stale old
+                    // token if another update already replaced it.
+                    if current_account.is_some() {
+                        updated_records.push((token.clone(), updated));
+                    }
                     if !removed_by_policy {
                         refreshed += 1;
                     }
@@ -5535,7 +5588,12 @@ async fn refresh_accounts_now_with_deadline(
                 if code != "tls_error" {
                     errors.push(refresh_error_value(&token, code));
                 }
-                if account_known && code == "invalid_token" {
+                if account_known
+                    && (code == "invalid_token"
+                        || current_account.as_ref().is_some_and(|account| {
+                            account_pool::account_import_source_key(account).is_some()
+                        }))
+                {
                     invalid_tokens.push((token.clone(), code));
                 }
             }
@@ -6519,6 +6577,32 @@ async fn refresh_account_with_source_if_expiring(
     account: &Value,
 ) -> Result<Value, &'static str> {
     let token = account_token(account).ok_or("invalid_account")?;
+    let abnormal_import = account.get("status").and_then(Value::as_str) == Some("异常")
+        && account_pool::account_import_source_key(account).is_some();
+    if abnormal_import {
+        let recovery = tokio::time::timeout(
+            Duration::from_secs(120),
+            refresh_invalid_account_from_import_source(state, &token),
+        )
+        .await;
+        match recovery {
+            Ok(Ok(Some(updated))) => return Ok(updated),
+            Ok(Ok(None)) => {
+                return match refresh_access_token_account(state, account).await {
+                    Err("invalid_token") => Err("source_token_unchanged"),
+                    result => result,
+                };
+            }
+            Ok(Err(error)) => {
+                log_import_source_refresh_failure(state, &token, error);
+                return Err(error);
+            }
+            Err(_) => {
+                log_import_source_refresh_failure(state, &token, "source_refresh_timeout");
+                return Err("source_refresh_timeout");
+            }
+        }
+    }
     let expiring_soon = jwt_payload(&token)
         .and_then(|payload| payload.get("exp").and_then(Value::as_i64))
         .is_some_and(|expires_at| {
@@ -36347,6 +36431,60 @@ mod tests {
         assert_eq!(python_refreshed_account_plan_type(&padded), "  pro  ");
     }
 
+    #[test]
+    fn account_refresh_watcher_batches_oldest_import_failures_first() {
+        let mut records = (0..ACCOUNT_REFRESH_WATCHER_RECOVERY_BATCH + 1)
+            .map(|index| {
+                json!({
+                    "access_token": format!("retry-token-{index:02}"),
+                    "status": "异常",
+                    "last_refresh_error_at": format!("2026-12-14T00:{index:02}:00Z"),
+                    "_import_source": {"kind":"ccload", "server_id":"cc", "item_id":index.to_string()}
+                })
+            })
+            .collect::<Vec<_>>();
+        records.push(json!({
+            "access_token":"unrelated-normal-token",
+            "status":"正常"
+        }));
+
+        let (retry_tokens, recovery_pending) = account_watcher_tokens_from_records(&records);
+        assert!(recovery_pending);
+        assert_eq!(retry_tokens.len(), ACCOUNT_REFRESH_WATCHER_RECOVERY_BATCH);
+        assert!(retry_tokens.contains(&"retry-token-00".to_owned()));
+        assert!(!retry_tokens.contains(&format!(
+            "retry-token-{:02}",
+            ACCOUNT_REFRESH_WATCHER_RECOVERY_BATCH
+        )));
+        assert!(!retry_tokens.contains(&"unrelated-normal-token".to_owned()));
+
+        let make_token = |expires_at| {
+            let payload = URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&json!({"exp":expires_at})).expect("JWT claims"));
+            format!("e30.{payload}.signature")
+        };
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let expiring_token = make_token(now + 60);
+        let live_token = make_token(now + 3600);
+        let healthy_records = vec![
+            json!({"access_token":"normal-token", "status":"正常"}),
+            json!({"access_token":"limited-token", "status":"限流"}),
+            json!({"access_token":expiring_token, "status":"正常"}),
+            json!({"access_token":live_token, "status":"正常"}),
+            json!({"access_token":"unlinked-invalid-token", "status":"异常"}),
+        ];
+        let (tokens, recovery_pending) = account_watcher_tokens_from_records(&healthy_records);
+        assert!(!recovery_pending);
+        assert_eq!(
+            tokens,
+            vec![
+                "normal-token".to_owned(),
+                "limited-token".to_owned(),
+                expiring_token,
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn account_refresh_uses_access_token_only_and_refreshes_metadata() {
         let calls = Arc::new(StdMutex::new(Vec::<String>::new()));
@@ -44857,7 +44995,18 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("ccLoad rate-limit mock server");
         });
 
-        let rotated_old_token = format!("e30.{payload}.rotated-signature");
+        let rotated_old_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "exp": time::OffsetDateTime::now_utc().unix_timestamp().saturating_add(3600),
+                "sub": "user-1",
+                "https://api.openai.com/auth": {
+                    "user_id": "user-1",
+                    "chatgpt_account_id": "account-1"
+                }
+            }))
+            .expect("live invalid token claims"),
+        );
+        let rotated_old_token = format!("e30.{rotated_old_payload}.rotated-signature");
         let account_path = account_snapshot_path("ccload-rate-limited-token-rotation");
         let data_dir = account_path.parent().expect("account data directory");
         fs::write(
