@@ -6621,7 +6621,7 @@ async fn refresh_account_with_source_if_expiring(
                     .saturating_add(300)
         });
     if expiring_soon
-        && is_ccload_import_account(account)
+        && account_pool::account_import_source_key(account).is_some()
         && let Ok(Ok(Some(updated))) = tokio::time::timeout(
             Duration::from_secs(120),
             refresh_invalid_account_from_import_source(state, &token),
