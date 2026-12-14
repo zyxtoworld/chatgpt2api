@@ -1580,7 +1580,7 @@ impl AccountStore {
 }
 
 fn update_refreshed_account_in_records(
-    records: &mut Vec<serde_json::Value>,
+    records: &mut [serde_json::Value],
     old_token: &str,
     updated: &mut serde_json::Value,
 ) -> Result<bool, ApiError> {

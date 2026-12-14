@@ -5181,7 +5181,8 @@ fn account_watcher_tokens_from_records(records: &[Value]) -> (Vec<String>, bool)
         })
         .filter_map(|record| {
             let token = account_token(record)?;
-            let expires_at = jwt_payload(&token).get("exp").and_then(Value::as_i64);
+            let expires_at =
+                jwt_payload(&token).and_then(|payload| payload.get("exp").and_then(Value::as_i64));
             expires_at
                 .is_none_or(|expires_at| expires_at <= refresh_before)
                 .then_some(token)
@@ -44907,7 +44908,10 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                 if channel_id == 9 {
                     return StatusCode::NOT_FOUND.into_response();
                 }
-                assert!(matches!(channel_id, 7 | 8));
+                assert!(
+                    matches!(channel_id, 7 | 8),
+                    "unexpected forced refresh for channel {channel_id}"
+                );
                 Json(json!({"success":true,"data":{
                     "oauth_credential":{"access_token":"fresh-ccload-token"}
                 }}))
@@ -45006,7 +45010,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             }))
             .expect("live invalid token claims"),
         );
-        let rotated_old_token = format!("e30.{rotated_old_payload}.rotated-signature");
+        let rotated_old_token = format!("e30.{rotated_old_payload}.old-signature");
         let account_path = account_snapshot_path("ccload-rate-limited-token-rotation");
         let data_dir = account_path.parent().expect("account data directory");
         fs::write(
