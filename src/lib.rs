@@ -5576,7 +5576,7 @@ async fn refresh_accounts_now_with_deadline(
                 if account_known {
                     // Source rotation persists before returning; skip the stale old
                     // token if another update already replaced it.
-                    if current_account.is_some() {
+                    if account_token(&updated).as_deref() == Some(token.as_str()) {
                         updated_records.push((token.clone(), updated));
                     }
                     if !removed_by_policy {
