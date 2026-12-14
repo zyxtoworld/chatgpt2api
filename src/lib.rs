@@ -5599,7 +5599,10 @@ async fn refresh_accounts_now_with_deadline(
                 if code != "tls_error" {
                     errors.push(refresh_error_value(&token, code));
                 }
-                if account_known && code == "invalid_token" {
+                let ccload_import = current_account
+                    .as_ref()
+                    .is_some_and(is_ccload_import_account);
+                if account_known && (code == "invalid_token" || ccload_import) {
                     invalid_tokens.push((token.clone(), code));
                 }
             }
