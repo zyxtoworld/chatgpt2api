@@ -4347,7 +4347,12 @@ async fn refresh_ccload_account_from_usage(
         "chatgpt-account-id",
         HeaderValue::from_bytes(account_id.as_bytes()).map_err(|_| "invalid_account")?,
     );
-    headers.insert("originator", HeaderValue::from_static("Codex Desktop"));
+    headers.insert(header::USER_AGENT, HeaderValue::from_static("codex-cli"));
+    headers.insert(
+        "openai-beta",
+        HeaderValue::from_static("responses=experimental"),
+    );
+    headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
     let usage = account_upstream_json_at_with_headers(
         state,
         client,
@@ -45364,7 +45369,15 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                         && headers
                             .get("originator")
                             .and_then(|value| value.to_str().ok())
-                            == Some("Codex Desktop")
+                            == Some("codex_cli_rs")
+                        && headers
+                            .get(header::USER_AGENT)
+                            .and_then(|value| value.to_str().ok())
+                            == Some("codex-cli")
+                        && headers
+                            .get("openai-beta")
+                            .and_then(|value| value.to_str().ok())
+                            == Some("responses=experimental")
                 }) {
                     Json(json!({
                         "account_id":matched_account_id,
