@@ -45138,6 +45138,89 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ccload_source_refresh_skips_channels_requiring_reauthorization() {
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let login = post(|Json(payload): Json<Value>| async move {
+            assert_eq!(payload["password"], "cc-password");
+            Json(json!({"success":true,"data":{"token":"cc-admin","role":"admin"}}))
+        });
+        let editor = get(|AxumPath(id): AxumPath<String>| async move {
+            assert_eq!(id, "7");
+            Json(json!({"success":true,"data":{
+                "channel":{"id":7,"enabled":true,"auth_type":"codex_oauth","codex_requires_reauthorization":true},
+                "oauth_credential":{"access_token":"expired-ccload-token"}
+            }}))
+        });
+        let refresh_calls_for_route = refresh_calls.clone();
+        let refresh = post(move || {
+            let refresh_calls = refresh_calls_for_route.clone();
+            async move {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Json(
+                    json!({"success":true,"data":{"oauth_credential":{"access_token":"unexpected-new-token"}}}),
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ccLoad reauthorization listener");
+        let address = listener
+            .local_addr()
+            .expect("ccLoad reauthorization address");
+        let base = format!("http://{address}");
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/__ready", get(|| async { StatusCode::NO_CONTENT }))
+                    .route("/login", post(login))
+                    .route("/admin/channels/{id}/editor", get(editor))
+                    .route(
+                        "/admin/channels/{id}/codex-credential/refresh",
+                        post(refresh),
+                    ),
+            )
+            .await
+            .expect("ccLoad reauthorization mock server");
+        });
+        let account_path = account_snapshot_path("ccload-source-reauth-required");
+        fs::write(&account_path, b"[]").expect("empty account snapshot");
+        let state = AppState::new(AppConfig {
+            version: "ccload-source-reauth-required".to_owned(),
+            auth_key: Some("admin".to_owned()),
+            models: vec!["auto".to_owned()],
+            upstream_base_url: None,
+            upstream_auth: None,
+            auth_keys_path: None,
+            models_path: None,
+            accounts_path: Some(account_path.clone()),
+            upstream_protocol: UpstreamProtocol::ChatGpt,
+        })
+        .expect("state with ccLoad source");
+        mutate_server_registry(&state, "ccload", |items| {
+            items.push(json!({"id":"cc-reauth","base_url":base,"password":"cc-password"}));
+            Ok(())
+        })
+        .expect("register ccLoad source");
+        wait_for_test_http_ready(&format!("http://{address}"), "/__ready").await;
+
+        let account = json!({
+            "access_token":"expired-ccload-token",
+            "_import_source":{"kind":"ccload","server_id":"cc-reauth","item_id":"7"}
+        });
+        let result = management::refresh_import_source_access_token(&state, &account).await;
+        assert!(matches!(result, Err("source_reauthorization_required")));
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+
+        state.account_type_catalog.shutdown().await;
+        server.abort();
+        let _ = server.await;
+        drop(state);
+        fs::remove_dir_all(account_path.parent().expect("account data directory"))
+            .expect("remove ccLoad reauthorization test data");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ccload_token_rotation_persists_new_token_when_quota_probe_is_rate_limited() {
         let rate_limited_payload = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({

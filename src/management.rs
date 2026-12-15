@@ -4578,6 +4578,13 @@ pub(super) async fn refresh_import_source_access_token(
             if !channel_matches {
                 return Err("source_unavailable");
             }
+            if channel
+                .and_then(|channel| channel.get("codex_requires_reauthorization"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Err("source_reauthorization_required");
+            }
             let editor_credential = normalized_ccload_credential(
                 editor
                     .get("data")
