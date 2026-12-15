@@ -6808,13 +6808,17 @@ async fn refresh_account_with_source_if_expiring(
         match recovery {
             Ok(Ok(Some(updated))) => return Ok(updated),
             Ok(Ok(None)) => return refresh_access_token_account(state, account).await,
+            Ok(Err("source_unavailable" | "source_refresh_timeout")) => {
+                log_import_source_refresh_failure(state, &token, "source_unavailable");
+                return refresh_access_token_account(state, account).await;
+            }
             Ok(Err(error)) => {
                 log_import_source_refresh_failure(state, &token, error);
                 return Err(error);
             }
             Err(_) => {
                 log_import_source_refresh_failure(state, &token, "source_refresh_timeout");
-                return Err("source_refresh_timeout");
+                return refresh_access_token_account(state, account).await;
             }
         }
     }
@@ -45195,6 +45199,18 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         );
         let invalid_quota_probe_token = format!("e30.{invalid_quota_probe_payload}.signature");
         let editor_invalid_quota_probe_token = invalid_quota_probe_token.clone();
+        let source_unavailable_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "exp": time::OffsetDateTime::now_utc().unix_timestamp().saturating_add(3600),
+                "sub": "user-13",
+                "https://api.openai.com/auth": {
+                    "user_id": "user-13",
+                    "chatgpt_account_id": "account-13"
+                }
+            }))
+            .expect("source-unavailable token claims"),
+        );
+        let source_unavailable_token = format!("e30.{source_unavailable_payload}.signature");
         let rotated_claims = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({
                 "exp": time::OffsetDateTime::now_utc().unix_timestamp().saturating_add(3600),
@@ -45217,6 +45233,9 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             let editor_invalid_quota_probe_token = editor_invalid_quota_probe_token.clone();
             async move {
                 let channel_id = id.parse::<u64>().expect("numeric channel id");
+                if channel_id == 13 {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 assert!((7..=12).contains(&channel_id));
                 let access_token = match channel_id {
                     7 => editor_old_token,
@@ -45231,6 +45250,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     "channel":{"id":channel_id,"enabled":true,"auth_type":"codex_oauth"},
                     "oauth_credential":{"access_token":access_token}
                 }}))
+                .into_response()
             }
         });
         let refresh_call_count = Arc::new(AtomicUsize::new(0));
@@ -45319,8 +45339,10 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             }
         });
         let quota_limited_token_for_usage = quota_limited_token.clone();
+        let source_unavailable_token_for_usage = source_unavailable_token.clone();
         let wham_usage = get(move |headers: HeaderMap| {
             let quota_limited_token = quota_limited_token_for_usage.clone();
+            let source_unavailable_token = source_unavailable_token_for_usage.clone();
             async move {
                 let authorization = headers
                     .get(header::AUTHORIZATION)
@@ -45329,15 +45351,23 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     .get("chatgpt-account-id")
                     .and_then(|value| value.to_str().ok());
                 let expected = format!("Bearer {quota_limited_token}");
-                if authorization == Some(expected.as_str())
-                    && account_id == Some("account-11")
-                    && headers
-                        .get("originator")
-                        .and_then(|value| value.to_str().ok())
-                        == Some("Codex Desktop")
-                {
+                let expected_source_unavailable = format!("Bearer {source_unavailable_token}");
+                let matched_account_id = if authorization == Some(expected.as_str()) {
+                    Some("account-11")
+                } else if authorization == Some(expected_source_unavailable.as_str()) {
+                    Some("account-13")
+                } else {
+                    None
+                };
+                if let Some(matched_account_id) = matched_account_id.filter(|expected| {
+                    account_id == Some(*expected)
+                        && headers
+                            .get("originator")
+                            .and_then(|value| value.to_str().ok())
+                            == Some("Codex Desktop")
+                }) {
                     Json(json!({
-                        "account_id":"account-11",
+                        "account_id":matched_account_id,
                         "plan_type":"plus",
                         "rate_limit":{
                             "allowed":false,
@@ -45461,6 +45491,16 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                     "source_type": "codex",
                     "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"12"}
                 },
+                {
+                    "access_token": source_unavailable_token,
+                    "status": "异常",
+                    "quota": 0,
+                    "user_id": "user-13",
+                    "chatgpt_account_id": "account-13",
+                    "type": "pro",
+                    "source_type": "codex",
+                    "_import_source": {"kind":"ccload", "server_id":"cc-rate-limit", "item_id":"13"}
+                },
             ]))
             .expect("ccLoad expired-account fixtures"),
         )
@@ -45499,7 +45539,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("rotate expired ccLoad token despite quota 429");
         assert_eq!(first["refreshed"], 1);
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 6);
+        assert_eq!(records.len(), 7);
         let limited = records
             .iter()
             .find(|record| record["access_token"] == "fresh-ccload-token")
@@ -45532,7 +45572,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
                 .expect("trust Codex usage authentication despite metadata endpoint 401s");
         assert_eq!(quota_limited["refreshed"], 1);
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 6);
+        assert_eq!(records.len(), 7);
         let usage_limited = records
             .iter()
             .find(|record| record["access_token"] == quota_limited_token)
@@ -45553,13 +45593,30 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
         assert_eq!(rejected["refreshed"], 0);
         assert_eq!(rejected["errors"][0]["code"], "invalid_token");
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 6);
+        assert_eq!(records.len(), 7);
         let rejected_account = records
             .iter()
             .find(|record| record["access_token"] == invalid_quota_probe_token)
             .expect("rejected credential remains for manual review");
         assert_eq!(rejected_account["status"], "异常");
         assert_eq!(rejected_account["invalid_count"], 1);
+
+        let source_unavailable = refresh_accounts_now(
+            &state,
+            std::slice::from_ref(&source_unavailable_token),
+            None,
+        )
+        .await
+        .expect("fall back to Codex usage validation when ccLoad editor is unavailable");
+        assert_eq!(source_unavailable["refreshed"], 1);
+        let records = state.account_store.raw_records();
+        assert_eq!(records.len(), 7);
+        let retained_from_usage = records
+            .iter()
+            .find(|record| record["access_token"] == source_unavailable_token)
+            .expect("valid token remains usable after ccLoad editor outage");
+        assert_eq!(retained_from_usage["status"], "限流");
+        assert_eq!(retained_from_usage["invalid_count"], 0);
 
         let mismatch = refresh_invalid_account_from_import_source(&state, &mismatch_token).await;
         assert!(matches!(mismatch, Err("source_identity_mismatch")));
@@ -45589,7 +45646,7 @@ data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
             .expect("retain ccLoad source account when rate-limited");
         assert_eq!(second["refreshed"], 1);
         let records = state.account_store.raw_records();
-        assert_eq!(records.len(), 6);
+        assert_eq!(records.len(), 7);
         assert!(records.iter().any(|record| {
             record["access_token"] == "fresh-ccload-token" && record["status"] == "限流"
         }));
